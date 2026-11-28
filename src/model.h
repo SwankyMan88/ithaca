@@ -145,6 +145,9 @@ private:
     uint16_t* skv_host_ = nullptr; size_t skv_host_cap_ = 0;   // page-locked: the new K/V rows of each streamed layer, until the chunk ends
     struct StreamRows { int li; size_t off; };
     std::vector<StreamRows> stream_rows_;
+    float* sst_host_ = nullptr; size_t sst_cap_ = 0;   // page-locked: state layers' new states, until the chunk ends
+    struct StreamState { float* dst; size_t off, n; };
+    std::vector<StreamState> stream_states_;
     bool kv16_ = false;                                 // gpu_layer: this layer's cache is the fp16 stream cache
     std::vector<void*> pins_;   // page-locked copies of the layers kept in RAM
     bool streamable(Layer& L);

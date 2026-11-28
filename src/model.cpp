@@ -508,7 +508,9 @@ void Model::upload_small(Layer& L) {
 // from the host cache, the chunk's new rows back into it afterwards, so decoding on the CPU later sees them.
 // Not for state layers (their state lives on the host) and latent attention.
 bool Model::streamable(Layer& L) {
-    if (L.kva.t || L.ssm_in.t || L.dnet || L.sconv || L.state == TIER_GPU) return false;
+    // state layers (Mamba, DeltaNet, short conv) take their state along: it goes up before and comes back after.
+    // (With the GPU in use at all, their kernels run there: the tier plan keeps such models off the GPU otherwise.)
+    if (L.kva.t || L.state == TIER_GPU) return false;
     for (Lin* l : L.lins()) if (l->t && (!CudaTier::can_load(l->t->type) || l->cols % 32)) return false;
     return true;
 }
@@ -547,6 +549,13 @@ bool Model::stream_plan(int n, const std::vector<char>& on_gpu) {
         if (!skc_ || !svc_) { if (skc_) cu.free(skc_); if (svc_) cu.free(svc_); skc_ = svc_ = 0; return false; }
         skv_cap_ = cap;
     }
+    size_t st = 0;   // page-locked room for the state layers' states coming back
+    for (int li : sq_) st += layers_[li].conv_st.size() + layers_[li].ssm_st.size();
+    if (st > sst_cap_) {
+        if (sst_host_) cu.host_free(sst_host_);
+        sst_host_ = (float*)cu.host_alloc(st * 4); sst_cap_ = sst_host_ ? st : 0;
+        if (!sst_host_) return false;
+    }
     sq_ok_.assign(sq_.size(), 0);
     for (int j = 0; j < (int)sq_.size() && j < sw_n_; j++) stream_stage(j);
     return true;
@@ -581,6 +590,11 @@ void Model::stream_begin(Layer& L, int li, int j) {
     CudaTier& cu = cuda();
     const size_t kvd = (size_t)hp.n_kv * hp.hd;
     cu.stage_event(j % sw_n_, true, false);   // compute waits for this layer's weights
+    if (L.dnet || L.ssm_in.t || L.sconv) {   // a state layer: its state as the CPU left it
+        if (L.d_convst) cu.htod_async(L.d_convst, L.conv_st.data(), L.conv_st.size() * 4);
+        if (L.d_ssmst) cu.htod_async(L.d_ssmst, L.ssm_st.data(), L.ssm_st.size() * 4);
+        return;
+    }
     if (n_past > 0) {   // the earlier positions of this layer, from the host cache
         const size_t o = (size_t)li * ctx * kvd;
         cu.htod_async(skc_, &kc_[o], (size_t)n_past * kvd * 2);
@@ -592,6 +606,20 @@ void Model::stream_begin(Layer& L, int li, int j) {
 
 void Model::stream_end(Layer& L, int li, int n, int j) {
     CudaTier& cu = cuda();
+    if (L.dnet || L.ssm_in.t || L.sconv) {   // the new state goes back to the host (copied in at stream_flush)
+        size_t off = 0;
+        for (auto& q : stream_states_) off = std::max(off, q.off + q.n);
+        for (auto* v : {&L.conv_st, &L.ssm_st}) {
+            const uint64_t src = v == &L.conv_st ? L.d_convst : L.d_ssmst;
+            if (!src || v->empty() || off + v->size() > sst_cap_) continue;
+            cu.dtoh_async(sst_host_ + off, src, v->size() * 4);
+            stream_states_.push_back({v->data(), off, v->size()}); off += v->size();
+        }
+        for (Lin* l : L.lins()) l->dptr.store(0);
+        cu.stage_event(j % sw_n_, false, true);
+        if (j + sw_n_ < (int)sq_.size()) stream_stage(j + sw_n_);
+        return;
+    }
     const size_t kvd = (size_t)hp.n_kv * hp.hd, rows = (size_t)n * kvd;
     const size_t need = (stream_rows_.size() + 1) * rows * 2;   // K and V of this layer, after the ones before it
     if (need > skv_host_cap_) {   // grows rarely: sized for every layer of a full chunk
@@ -623,9 +651,11 @@ void Model::stream_end(Layer& L, int li, int n, int j) {
     if (j + sw_n_ < (int)sq_.size()) stream_stage(j + sw_n_);
 }
 
-void Model::stream_flush(int n) {   // the chunk is done: its streamed layers' new K/V rows into the host cache
-    if (stream_rows_.empty()) return;
+void Model::stream_flush(int n) {   // the chunk is done: its streamed layers' new K/V rows (and states) into host memory
+    if (stream_rows_.empty() && stream_states_.empty()) return;
     cuda().sync();
+    for (auto& q : stream_states_) memcpy(q.dst, sst_host_ + q.off, q.n * 4);
+    stream_states_.clear();
     const size_t kvd = (size_t)hp.n_kv * hp.hd, rows = (size_t)n * kvd;
     for (auto& r : stream_rows_) {
         const size_t o = ((size_t)r.li * ctx + n_past) * kvd;
@@ -635,7 +665,7 @@ void Model::stream_flush(int n) {   // the chunk is done: its streamed layers' n
 }
 
 void Model::stream_release() {   // after the request: the VRAM goes back to whoever needs it
-    if (!sw_n_ && !skc_ && !skv_host_) return;
+    if (!sw_n_ && !skc_ && !skv_host_ && !sst_host_) return;
     CudaTier& cu = cuda();
     cu.sync();
     for (int k = 0; k < sw_n_; k++) cu.free(sw_[k]);
@@ -643,8 +673,9 @@ void Model::stream_release() {   // after the request: the VRAM goes back to who
     if (skc_) cu.free(skc_);
     if (svc_) cu.free(svc_);
     if (skv_host_) cu.host_free(skv_host_);
-    skc_ = svc_ = 0; sw_cap_ = skv_cap_ = 0; skv_host_ = nullptr; skv_host_cap_ = 0;
-    stream_rows_.clear();
+    if (sst_host_) cu.host_free(sst_host_);
+    skc_ = svc_ = 0; sw_cap_ = skv_cap_ = 0; skv_host_ = nullptr; skv_host_cap_ = 0; sst_host_ = nullptr; sst_cap_ = 0;
+    stream_rows_.clear(); stream_states_.clear();
 }
 
 void Model::prefetch_thread() {
@@ -998,8 +1029,10 @@ void Model::post_logits(float* v, size_t n) const {
 void Model::dnet_cpu(Layer& L, int n) {
     const int dk = hp.ssm_state, nk = hp.ssm_groups, nh = hp.ssm_heads, dv = hp.ssm_inner / nh, ck = hp.ssm_conv, C = 2 * nk * dk + hp.ssm_inner;
     std::vector<float> qkv((size_t)n * C), z((size_t)n * hp.ssm_inner), al((size_t)n * nh), be((size_t)n * nh), y((size_t)n * hp.ssm_inner), xc(C);
-    matmul(L.ssm_in, xn_.data(), n, qkv.data()); matmul(L.dn_z, xn_.data(), n, z.data());
-    matmul(L.dn_a, xn_.data(), n, al.data()); matmul(L.dn_b, xn_.data(), n, be.data());
+    {
+        Lin* ws[4] = {&L.ssm_in, &L.dn_z, &L.dn_a, &L.dn_b}; float* ys[4] = {qkv.data(), z.data(), al.data(), be.data()};
+        matmul_many(4, ws, ys, xn_.data(), n);
+    }
     for (int t = 0; t < n; t++) {
         const float* xb = &qkv[(size_t)t * C];
         for (int c = 0; c < C; c++) {
