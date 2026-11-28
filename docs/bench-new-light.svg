@@ -23,10 +23,10 @@
 <text x="290" y="126" font-size="14" fill="#59636e" font-weight="600">GENERATING (tokens per second, higher is better)</text>
 <text x="36" y="168" font-size="16" fill="#1f2328" font-weight="600">gpt-oss 20B</text>
 <text x="36" y="190" font-size="13" fill="#59636e">Q2_K · 11.5 GB · MoE</text>
-<rect class="bar" style="animation-delay:0.15s" x="290" y="150" width="303.8" height="18" rx="4" fill="#7c6cff"/>
-<text class="num" style="animation-delay:0.90s" x="601.8" y="164" font-size="13" fill="#1f2328">115 <tspan font-weight="600" fill="#1a7f37">111%</tspan></text>
-<rect class="bar" style="animation-delay:0.20s" x="290" y="174" width="274.0" height="18" rx="4" fill="#afb8c1"/>
-<text x="572.0" y="188" font-size="13" fill="#59636e" class="num" style="animation-delay:0.95s">103</text>
+<rect class="bar" style="animation-delay:0.15s" x="290" y="150" width="303.4" height="18" rx="4" fill="#7c6cff"/>
+<text class="num" style="animation-delay:0.90s" x="601.4" y="164" font-size="13" fill="#1f2328">114 <tspan font-weight="600" fill="#1a7f37">106%</tspan></text>
+<rect class="bar" style="animation-delay:0.20s" x="290" y="174" width="287.2" height="18" rx="4" fill="#afb8c1"/>
+<text x="585.2" y="188" font-size="13" fill="#59636e" class="num" style="animation-delay:0.95s">108</text>
 <line x1="36" y1="208" x2="1064" y2="208" stroke="#eaeef2"/>
 <text x="36" y="242" font-size="16" fill="#1f2328" font-weight="600">DeepSeek-V2-Lite 16B</text>
 <text x="36" y="264" font-size="13" fill="#59636e">Q3_K_M · 8.1 GB · MLA + MoE</text>
@@ -52,10 +52,10 @@
 <text x="290" y="482" font-size="14" fill="#59636e" font-weight="600">READING A 512-TOKEN PROMPT (tokens per second)</text>
 <text x="36" y="524" font-size="16" fill="#1f2328" font-weight="600">gpt-oss 20B</text>
 <text x="36" y="546" font-size="13" fill="#59636e">Q2_K · 11.5 GB · MoE</text>
-<rect class="bar" style="animation-delay:0.55s" x="290" y="506" width="222.8" height="18" rx="4" fill="#7c6cff"/>
-<text class="num" style="animation-delay:1.30s" x="520.8" y="520" font-size="13" fill="#1f2328">2,407 <tspan font-weight="600" fill="#1a7f37">143%</tspan></text>
-<rect class="bar" style="animation-delay:0.60s" x="290" y="530" width="155.9" height="18" rx="4" fill="#afb8c1"/>
-<text x="453.9" y="544" font-size="13" fill="#59636e" class="num" style="animation-delay:1.35s">1,684</text>
+<rect class="bar" style="animation-delay:0.55s" x="290" y="506" width="227.2" height="18" rx="4" fill="#7c6cff"/>
+<text class="num" style="animation-delay:1.30s" x="525.2" y="520" font-size="13" fill="#1f2328">2,454 <tspan font-weight="600" fill="#1a7f37">101%</tspan></text>
+<rect class="bar" style="animation-delay:0.60s" x="290" y="530" width="226.0" height="18" rx="4" fill="#afb8c1"/>
+<text x="524.0" y="544" font-size="13" fill="#59636e" class="num" style="animation-delay:1.35s">2,441</text>
 <line x1="36" y1="564" x2="1064" y2="564" stroke="#eaeef2"/>
 <text x="36" y="598" font-size="16" fill="#1f2328" font-weight="600">DeepSeek-V2-Lite 16B</text>
 <text x="36" y="620" font-size="13" fill="#59636e">Q3_K_M · 8.1 GB · MLA + MoE</text>

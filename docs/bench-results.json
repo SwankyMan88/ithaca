@@ -53,11 +53,11 @@
   "model": "gpt-oss 20B (Q2_K)",
   "group": "newer families",
   "size_gb": 11.5,
-  "ith_pp": 2407.3,
-  "ith_tg": 114.58,
+  "ith_pp": 2454.0,
+  "ith_tg": 114.45,
   "ith_vram": 10593,
-  "lc_pp": 1684.5,
-  "lc_tg": 103.34,
+  "lc_pp": 2441.1,
+  "lc_tg": 108.32,
   "lc_build": "7fe450e19 #11146"
  },
  {

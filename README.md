@@ -139,7 +139,7 @@ Ithaca reads prompts at 103–140% of llama.cpp's speed on four of these five mo
   <img src="docs/bench-new-light.svg" alt="Generation and prompt speed of Ithaca and llama.cpp on gpt-oss, DeepSeek-V2-Lite, Qwen1.5-MoE and Granite 4.0 H">
 </picture>
 
-On mixture-of-experts, latent-attention and Mamba-hybrid models Ithaca is faster at both: prompts at 105–143% of llama.cpp's speed, generation at 111–129%.
+On mixture-of-experts, latent-attention and Mamba-hybrid models Ithaca is faster at both: prompts at 101–115% of llama.cpp's speed, generation at 106–129%.
 
 ### In real replies, with drafting
 
