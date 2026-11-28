@@ -83,7 +83,7 @@ bool Gx::init(std::string& err) {
             f_qx_ = cu().function(tm, "t_qx"); f_actq_ = cu().function(tm, "t_actq"); f_anq_ = cu().function(tm, "t_anq"); for (int i = 0; i < 8; i++) { f_mmq_[i] = cu().function(tm, ("t_mmq" + std::to_string(i)).c_str()); f_mmqs_[i] = cu().function(tm, ("t_mmqs" + std::to_string(i)).c_str()); f_mmqg_[i] = cu().function(tm, ("t_mmqg" + std::to_string(i)).c_str()); }
             if (getenv("ITHACA_KINFO")) {   // registers, spills and shared memory of the int8 matmuls
                 typedef int (__stdcall *FA)(int*, int, void*); FA fa = (FA)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuFuncGetAttribute");
-                const char* nm[] = {"t_mmq0", "t_mmq1", "t_mmq2", "t_mmq3", "t_mmq4", "t_mmqs0", "t_mmqs1", "t_mmqs2", "t_mmqs4", "t_mmqs5", "t_mmqg5", "t_mmqg1", "t_mmqs6", "t_mmqg6", "t_mmqs7"};
+                const char* nm[] = {"t_mmq0", "t_mmq1", "t_mmq2", "t_mmq3", "t_mmq4", "t_mmqs0", "t_mmqs1", "t_mmqs2", "t_mmqs4", "t_mmqs5", "t_mmqg5", "t_mmqg1", "t_mmqs6", "t_mmqg6", "t_mmqs7", "t_mmqs3"};
                 for (const char* n : nm) {
                     void* f = cu().function(tm, n); if (!f || !fa) continue;
                     int regs = 0, local = 0, shared = 0; fa(&regs, 4, f); fa(&local, 3, f); fa(&shared, 1, f);
@@ -432,7 +432,7 @@ bool Gx::linear_quant_grouped(uint64_t X, int M, int K, uint64_t S, uint64_t Q, 
     if (kind < 0 || kind >= 8 || !f_mmqg_[kind] || !quantize_x(X, M, K, same_x, XQ, XD)) return false;
     unsigned M_ = M, N_ = N, K_ = K;
     void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_, &off, &q_stride, &s_stride};
-    const int* tl = kMmqTiles[kind == 3 ? 0 : 1];
+    const int* tl = kMmqTiles[1];
     const int bm = 16 * tl[2] * tl[0], bn = 8 * tl[3] * tl[1];
     prof_launch(f_mmqg_[kind], (N + bn - 1) / bn, (maxc + bm - 1) / bm, E, 32 * tl[0] * tl[1], 0, a);
     return true;

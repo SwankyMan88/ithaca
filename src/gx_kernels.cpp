@@ -1211,7 +1211,7 @@ std::string gx_ptx_tc() {
            gen_mmq("t_mmqs0", 0, kMmqTiles[1]) + gen_mmq("t_mmqs1", 1, kMmqTiles[1]) + gen_mmq("t_mmqs2", 2, kMmqTiles[1]) +
            gen_mmq("t_mmqg0", 0, kMmqTiles[1], true) + gen_mmq("t_mmqg1", 1, kMmqTiles[1], true) + gen_mmq("t_mmqg2", 2, kMmqTiles[1], true) +
            gen_mmq("t_mmq4", 4, kMmqTiles[0]) + gen_mmq("t_mmqs4", 4, kMmqTiles[1]) + gen_mmq("t_mmqg4", 4, kMmqTiles[1], true) +
-           gen_mmq("t_mmq3", 3, kMmqTiles[0]) + gen_mmq("t_mmqg3", 3, kMmqTiles[0], true) +   // 6-bit: big tile only
+           gen_mmq("t_mmq3", 3, kMmqTiles[0]) + gen_mmq("t_mmqg3", 3, kMmqTiles[1], true) + gen_mmq("t_mmqs3", 3, kMmqTiles[1]) +   // 6-bit
            gen_mmq("t_mmq5", 5, kMmqTiles[1]) + gen_mmq("t_mmqs5", 5, kMmqTiles[1]) + gen_mmq("t_mmqg5", 5, kMmqTiles[1], true) +   // Q3_K as stored: small tiles only
            gen_mmq("t_mmq6", 6, kMmqTiles[1]) + gen_mmq("t_mmqs6", 6, kMmqTiles[1]) + gen_mmq("t_mmqg6", 6, kMmqTiles[1], true) +   // MXFP4
            gen_mmq("t_mmq7", 7, kMmqTiles[1]) + gen_mmq("t_mmqs7", 7, kMmqTiles[1]) + gen_mmq("t_mmqg7", 7, kMmqTiles[1], true) +   // IQ4_NL
