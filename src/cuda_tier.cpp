@@ -1186,7 +1186,7 @@ bool CudaTier::iq_to_q8(uint64_t W, int kind, int cols, int rows, uint64_t S, ui
 }
 bool CudaTier::can_load(int gtype) { return cv_mode(gtype) >= 0 || iq_index(gtype) >= 0; }
 size_t CudaTier::gpu_bytes(int gtype, int rows, int cols) {
-    if (iq_index(gtype) >= 0) return gtype_row_bytes(gtype, cols) * rows;
+    if (iq_index(gtype) >= 0) return gtype_row_bytes(gtype, cols) * rows + 256;   // tail padding: the Q3_K prompt kernel reads up to 18 bytes past a block
     size_t nblk = (size_t)rows * (cols / 32);
     int m = cv_mode(gtype);
     if (m == 0) return (nblk * 2 + 255) / 256 * 256 + nblk * 16;
@@ -1200,7 +1200,7 @@ uint64_t CudaTier::load_weight(void* file, uint64_t off, size_t nbytes, int gtyp
     if (iq_index(gtype) >= 0) {   // IQ: the GGUF blocks go to VRAM as they are
         if (!ok_ || cols % 256 && gtype != GT_IQ4_NL && gtype != GT_MXFP4 || nbytes != gtype_row_bytes(gtype, cols) * rows) return 0;
         kind = K_IQ + iq_index(gtype); qoff = 0;
-        uint64_t dst = alloc(nbytes);
+        uint64_t dst = alloc(nbytes + 256);   // tail padding (gpu_bytes)
         if (!dst) return 0;
         std::lock_guard<std::recursive_mutex> l(m_);
         cuCtxSetCurrent(ctx_);

@@ -578,6 +578,12 @@ std::string gen_flash_kv(const char* name, int D, int DV, bool q8 = false) {
     o(" add.u32 %%r64,%%r55,127; sub.u32 %%r65,%%r1,1; min.u32 %%r64,%%r64,%%r65; add.u32 %%r66,%%r2,%%r64; add.u32 %%r66,%%r66,1; @%%p8 add.u32 %%r66,%%r2,%%r53;");   // kend
     o(" mov.u32 %%r20,0; add.u32 %%r67,%%r2,%%r55; add.u32 %%r67,%%r67,1; setp.gt.u32 %%p10,%%r67,%%r69; and.pred %%p10,%%p10,%%p9; @%%p10 sub.u32 %%r20,%%r67,%%r69; and.b32 %%r20,%%r20,-64;");
     o(" mov.u64 %%rd5,sK; mov.u64 %%rd6,sV;");
+    // this warp's key range over its 16 rows: hi of its last row (r73), lo of its first (r74). A key tile outside it is
+    // masked for every row of the warp, so the warp skips its math (the result is the same: such a tile changes
+    // nothing). ITHACA_NO_FSKIP=1 keeps it.
+    static const bool fskip = !getenv("ITHACA_NO_FSKIP");
+    o(" .reg .pred %%pws; add.u32 %%r73,%%r2,%%r9; add.u32 %%r73,%%r73,15; @%%p8 mov.u32 %%r73,%%r57;");
+    o(" mov.u32 %%r74,0; add.u32 %%r75,%%r2,%%r9; add.u32 %%r75,%%r75,1; setp.gt.u32 %%pws,%%r75,%%r69; and.pred %%pws,%%pws,%%p9; @%%pws sub.u32 %%r74,%%r75,%%r69;");
     // Q fragments, pre-scaled by softmax scale * log2(e)
     o(" mad.lo.u32 %%r14,%%r12,%%r3,%%r11; mul.wide.u32 %%rd7,%%r14,4; add.u64 %%rd7,%%rd1,%%rd7;");
     o(" mad.lo.u32 %%r15,%%r13,%%r3,%%r11; mul.wide.u32 %%rd8,%%r15,4; add.u64 %%rd8,%%rd1,%%rd8;");
@@ -630,6 +636,7 @@ std::string gen_flash_kv(const char* name, int D, int DV, bool q8 = false) {
     o(" add.u32 %%r21,%%r21,%d; bra LV;", NT);
     o("LVE:");
     o(" bar.sync 0;");
+    if (fskip) o(" add.u32 %%r76,%%r20,63; setp.gt.u32 %%pws,%%r20,%%r73; setp.lt.or.u32 %%pws,%%r76,%%r74,%%pws; @%%pws bra.uni KSK;");
     for (int j = 0; j < 8; j++) {
         for (int i = 0; i < 4; i++) o(" mov.f32 %%s%d,0f00000000;", j * 4 + i);
         o(" add.u32 %%r27,%%r7,%d; mul.lo.u32 %%r27,%%r27,%d; shl.b32 %%r28,%%r8,1; add.u32 %%r27,%%r27,%%r28; mul.wide.u32 %%rd17,%%r27,2; add.u64 %%rd17,%%rd5,%%rd17;", j * 8, DP);
@@ -675,6 +682,7 @@ std::string gen_flash_kv(const char* name, int D, int DV, bool q8 = false) {
               dt * 4, dt * 4 + 1, dt * 4 + 2, dt * 4 + 3, dt * 4, dt * 4 + 1, dt * 4 + 2, dt * 4 + 3);
         }
     }
+    o("KSK:");
     o(" add.u32 %%r20,%%r20,64; bra KB;");
     o("END:");
     o(" rcp.approx.f32 %%f18,%%l0; rcp.approx.f32 %%f19,%%l1;");
@@ -886,6 +894,14 @@ std::string gen_anq(const char* name) {
 
 // t_mmq*: Y[M][N] = X[M][K] W^T. XQ int8 [M][K], XD float2 [M][K/32]; W rows in the chat GPU layout:
 // kind 0 = 4-bit (q-8)*d, kind 1 = int8 q*d, kind 2 = 4-bit q*d - m.
+// kind 5 = Q3_K as it is in the GGUF (110-byte blocks of 256, not aligned): every K step copies each row's block
+// with 16-byte loads from the aligned address below it (like the int8 loader; the weights have 256 bytes of tail
+// padding in VRAM) into a staging tile; then each thread decodes one 16-wide column of a row's half block from
+// there (qs, hmask, the packed scales and d, realigned with funnel shifts) into int8 q - 4 for the four 32-wide
+// blocks plus the four per-16 scales d * (sc - 32). The math is the 6-bit kernel's (two k16 mma per 32).
+// kind 6 = MXFP4 (17-byte blocks of 32: e8m0 scale, 16 bytes of 4-bit codes), kind 7 = IQ4_NL (18: f16 scale + 16):
+// staged the same way; each thread decodes two blocks of a row through the 16-entry value table (prmt) into int8
+// plus one scale per 32, and the math is the int8 kernel's.
 // A block computes (WM*FM*16 tokens) x (WN*FN*8 weight rows) with WM x WN warps; big tiles
 // so every byte loaded into shared memory is reused many times (llama.cpp uses 128 x 128 on Ampere).
 // 128-wide K steps; the next step is loaded into registers while the current one computes.
@@ -893,11 +909,13 @@ std::string gen_anq(const char* name) {
 // weights sit e * stride bytes further on (quants pQs, scales pSs).
 std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = false) {   // tile: warps M, warps N, fragments M, fragments N
     Out o;
-    const bool qk = kind == 4, qm = kind == 2 || qk, q4 = kind == 0 || qm, q6 = kind == 3, pair = qm || q6;
+    const bool qk = kind == 4, qm = kind == 2 || qk, q4 = kind == 0 || qm, q6 = kind == 3, q3 = kind == 5, mx = kind == 6, nl = kind == 7, lut = mx || nl, raw = q3 || lut, pair = qm || q6 || q3, split = q6 || q3;
+    const int BB = mx ? 17 : 18, QO = mx ? 1 : 2;                 // lut kinds: block bytes, offset of the codes
     const int WM = tile[0], WN = tile[1], FM = tile[2], FN = tile[3], T = 32 * WM * WN, BM = 16 * FM * WM, BN = 8 * FN * WN, BK = 128, NB = BK / 32;
     const int SA = BK + 16, RB = q4 ? BK / 2 : q6 ? BK / 4 * 3 : BK, SB = RB + 16;   // shared row strides (bytes), padded against bank conflicts
     const int CA = BK / 16, CB = RB / 16;                          // 16-byte chunks per row
     const int EA = BM * CA / T, EB = (BN * CB + T - 1) / T;        // chunks per thread (weights: the last may be partial)
+    if (raw && BN * 2 != T) return "";                            // raw kinds: two decode units per row, one per thread
     const int WB = pair ? 8 : 4, SSA = NB * 8 + 8, SSB = NB * WB + WB;   // scale tiles (f32): (d, d*sum) per token row; d or (d, m) per weight row
     const int WG = qk ? 1 : WB / 2;   // qk: gsb holds a block index (scales are in 20-byte records)
     (void)0;                                         // weight scales in VRAM are f16
@@ -910,13 +928,18 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     o(" .reg .pred %%p<8>; .reg .pred %%va<%d>, %%vb<%d>, %%vs<%d>; .reg .b32 %%cb<%d>; .reg .b64 %%sb<%d>;", EA, EB, EB, EB, EB);
     o(" .reg .b32 %%r<80>; .reg .b64 %%rd<24>; .reg .b64 %%ga<%d>; .reg .b64 %%gb<%d>; .reg .b64 %%gsa<%d>; .reg .b64 %%gsb<%d>; .reg .b64 %%ssa<%d>; .reg .b64 %%ssb<%d>;", EA, EB, ESA, ESB, ESA, ESB);
     o(" .reg .b32 %%ja<%d>; .reg .b32 %%jb<%d>;", ESA, ESB);
-    o(" .reg .f32 %%c<%d>; .reg .b32 %%i<%d>; .reg .b32 %%a<4>; .reg .b32 %%b<%d>; .reg .b32 %%x<%d>;", NC, FN * 4 * (q6 ? 2 : 1), FN * 2, (EA + EB) * 4);
+    o(" .reg .f32 %%c<%d>; .reg .b32 %%i<%d>; .reg .b32 %%a<4>; .reg .b32 %%b<%d>; .reg .b32 %%x<%d>;", NC, FN * 4 * (split ? 2 : 1), FN * 2, (EA + EB) * 4);
+    if (raw) o(" .reg .b32 %%qw<24>; .reg .b32 %%qv<8>; .reg .b64 %%qa<6>; .reg .f32 %%qf<2>; .reg .b32 %%qk<4>; .shared .align 16 .b8 sR[%d];", BN * SB);   // sR: raw staging
+    if (mx) o(" mov.b32 %%qk0,0x03020100; mov.b32 %%qk1,0x0C080604; mov.b32 %%qk2,0xFDFEFF00; mov.b32 %%qk3,0xF4F8FAFC;");   // 2 x e2m1 values
+    if (nl) o(" mov.b32 %%qk0,0xBFAD9881; mov.b32 %%qk1,0xF6EADDCF; mov.b32 %%qk2,0x26190D01; mov.b32 %%qk3,0x71594535;");   // kvalues_iq4nl
     o(" .reg .f32 %%dx<%d>; .reg .f32 %%xs<%d>; .reg .f32 %%dw<%d>; .reg .f32 %%mw<%d>; .reg .f32 %%f<4>;", NR, NR, NW, NW);
     o(" .reg .f32 %%ya<%d>; .reg .f32 %%yb<%d>; .reg .b16 %%h<2>;", ESA * 2, ESB * 2);
     o(" .shared .align 16 .b8 sA[%d]; .shared .align 16 .b8 sB[%d]; .shared .align 16 .b8 sSA[%d]; .shared .align 16 .b8 sSB[%d];", BM * SA, BN * SB, BM * SSA, BN * SSB);
     o(" ld.param.u64 %%rd1,[pX]; ld.param.u64 %%rd2,[pXD]; ld.param.u64 %%rd3,[pW]; ld.param.u64 %%rd4,[pS]; ld.param.u64 %%rd5,[pY];");
-    o(" ld.param.u32 %%r1,[pM]; ld.param.u32 %%r2,[pN]; ld.param.u32 %%r3,[pK]; shr.u32 %%r4,%%r3,5; shr.u32 %%r25,%%r3,%d;", q4 ? 1 : q6 ? 2 : 0);   // r4 = K/32, r25 = weight row bytes
+    o(" ld.param.u32 %%r1,[pM]; ld.param.u32 %%r2,[pN]; ld.param.u32 %%r3,[pK]; shr.u32 %%r4,%%r3,5; shr.u32 %%r25,%%r3,%d;", q4 ? 1 : q6 ? 2 : q3 ? 8 : lut ? 5 : 0);   // r4 = K/32, r25 = weight row bytes
     if (q6) o(" mul.lo.u32 %%r25,%%r25,3;");   // 6 bits per weight
+    if (q3) o(" mul.lo.u32 %%r25,%%r25,110;");   // 110-byte blocks of 256
+    if (lut) o(" mul.lo.u32 %%r25,%%r25,%d;", BB);
     if (grouped) {
         o(" mov.u32 %%r7,%%ctaid.z; ld.param.u64 %%rd19,[pOff]; mul.wide.u32 %%rd20,%%r7,4; add.u64 %%rd19,%%rd19,%%rd20;");
         o(" ld.global.u32 %%r8,[%%rd19]; ld.global.u32 %%r9,[%%rd19+4]; sub.u32 %%r1,%%r9,%%r8;");   // this expert's rows
@@ -938,11 +961,19 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
         o(" mad.lo.u32 %%r23,%%r22,%%r3,%%r19; cvt.u64.u32 %%ga%d,%%r23; add.u64 %%ga%d,%%rd1,%%ga%d;", e, e, e);
     }
     o(" mad.lo.u32 %%r24,%%r18,%d,%%r19; cvt.u64.u32 %%rd9,%%r24; add.u64 %%rd9,%%rd7,%%rd9;", SA);
-    for (int e = 0; e < EB; e++) {   // weight chunk tid + T*e: row (/ CB), byte (% CB)*16; vs = the chunk exists
+    if (raw) {   // unit = tid: row tid / 2 of the tile, half (tid % 2): q3 a 16-wide column, lut two blocks; row base in qa0, shared targets in qa4 (int8) / qa5 (scales)
+        o(" shr.u32 %%qw16,%%r12,1; and.b32 %%qw19,%%r12,1; add.u32 %%r22,%%qw16,%%r15; min.u32 %%r22,%%r22,%%r6; mul.wide.u32 %%qa0,%%r22,%%r25; add.u64 %%qa0,%%rd3,%%qa0;");
+        o(" mul.lo.u32 %%r24,%%qw16,%d; shl.b32 %%r23,%%qw19,%d; add.u32 %%r24,%%r24,%%r23; cvt.u64.u32 %%qa4,%%r24; add.u64 %%qa4,%%rd8,%%qa4;", SB, q3 ? 4 : 6);
+        o(" mov.u64 %%qa5,sSB; mul.lo.u32 %%r24,%%qw16,%d; shl.b32 %%r23,%%qw19,%d; add.u32 %%r24,%%r24,%%r23; cvt.u64.u32 %%rd14,%%r24; add.u64 %%qa5,%%qa5,%%rd14;", SSB, q3 ? 2 : 3);
+        o(" mov.u64 %%qa3,sR; mul.lo.u32 %%r24,%%qw16,%d; cvt.u64.u32 %%rd14,%%r24; add.u64 %%qa3,%%qa3,%%rd14;", SB);   // this unit's raw row
+    }
+    if (raw) o(" mov.u64 %%qa1,sR;");
+    for (int e = 0; e < EB; e++) {   // weight chunk tid + T*e: row (/ CB), byte (% CB)*16; vs = the chunk exists. q3: into sR, gb = row start
         o(" add.u32 %%r20,%%r12,%d; setp.lt.u32 %%vs%d,%%r20,%d; div.u32 %%r22,%%r20,%d; rem.u32 %%cb%d,%%r20,%d; shl.b32 %%cb%d,%%cb%d,4;", e * T, e, BN * CB, CB, e, CB, e, e);
-        o(" mad.lo.u32 %%r24,%%r22,%d,%%cb%d; cvt.u64.u32 %%sb%d,%%r24; add.u64 %%sb%d,%%rd8,%%sb%d;", SB, e, e, e, e);
+        o(" mad.lo.u32 %%r24,%%r22,%d,%%cb%d; cvt.u64.u32 %%sb%d,%%r24; add.u64 %%sb%d,%%%s,%%sb%d;", SB, e, e, e, raw ? "qa1" : "rd8", e);
         o(" add.u32 %%r22,%%r22,%%r15; setp.lt.u32 %%vb%d,%%r22,%%r2; and.pred %%vb%d,%%vb%d,%%vs%d; min.u32 %%r22,%%r22,%%r6;", e, e, e, e);
-        o(" mad.lo.u32 %%r23,%%r22,%%r25,%%cb%d; cvt.u64.u32 %%gb%d,%%r23; add.u64 %%gb%d,%%rd3,%%gb%d;", e, e, e, e);
+        if (raw) o(" mul.wide.u32 %%gb%d,%%r22,%%r25; add.u64 %%gb%d,%%rd3,%%gb%d;", e, e, e);
+        else o(" mad.lo.u32 %%r23,%%r22,%%r25,%%cb%d; cvt.u64.u32 %%gb%d,%%r23; add.u64 %%gb%d,%%rd3,%%gb%d;", e, e, e, e);
     }
     // fragment read bases: A row wm+g, byte 4t; B row wn+g, byte 4t
     o(" shl.b32 %%r27,%%r61,2;");
@@ -958,7 +989,7 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
         o(" add.u32 %%r29,%%r31,%%r16; min.u32 %%r29,%%r29,%%r5; mad.lo.u32 %%r29,%%r29,%%r4,%%ja%d; mul.wide.u32 %%gsa%d,%%r29,8; add.u64 %%gsa%d,%%rd2,%%gsa%d;", i, i, i, i);
         o(" mov.u64 %%ssa%d,sSA; mul.lo.u32 %%r29,%%r31,%d; mad.lo.u32 %%r37,%%ja%d,8,%%r29; cvt.u64.u32 %%rd14,%%r37; add.u64 %%ssa%d,%%ssa%d,%%rd14;", i, SSA, i, i, i);
     }
-    for (int i = 0; i < ESB; i++) {
+    for (int i = 0; i < (raw ? 0 : ESB); i++) {
         o(" add.u32 %%r30,%%r12,%d; div.u32 %%r31,%%r30,%d; rem.u32 %%jb%d,%%r30,%d;", i * T, NB, i, NB);
         o(" add.u32 %%r29,%%r31,%%r15; min.u32 %%r29,%%r29,%%r6; mad.lo.u32 %%r29,%%r29,%%r4,%%jb%d; mul.wide.u32 %%gsb%d,%%r29,%d;", i, i, WG);
         if (!qk) o(" add.u64 %%gsb%d,%%rd4,%%gsb%d;", i, i);
@@ -968,6 +999,15 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     o(" mov.u64 %%rd15,sSA; add.u32 %%r29,%%r62,%%r60; mul.lo.u32 %%r29,%%r29,%d; cvt.u64.u32 %%rd14,%%r29; add.u64 %%rd15,%%rd15,%%rd14;", SSA);
     o(" mov.u64 %%rd10,sSB; shl.b32 %%r29,%%r61,1; add.u32 %%r29,%%r29,%%r63; mul.lo.u32 %%r29,%%r29,%d; cvt.u64.u32 %%rd14,%%r29; add.u64 %%rd10,%%rd10,%%rd14;", SSB);
     for (int i = 0; i < NC; i++) o(" mov.f32 %%c%d,0f00000000;", i);
+    // 16-token fragments wholly past the last token (a MoE expert's few tokens, the last tile of a prompt) skip their
+    // mma and scaling: pfm<mt> = the fragment has a token. Warp-uniform.
+    // Grouped (MoE) kernels only: in dense ones the branches cost more than they save (they keep ptxas from
+    // interleaving the fragments).
+    const bool mskip = grouped && !getenv("ITHACA_NO_MSKIP");
+    if (mskip) {
+        o(" .reg .pred %%pfm<%d>;", FM);
+        for (int mt = 0; mt < FM; mt++) o(" add.u32 %%r52,%%r16,%%r62; add.u32 %%r52,%%r52,%d; setp.lt.u32 %%pfm%d,%%r52,%%r1;", mt * 16, mt);
+    }
     auto gload = [&](const char* k0) {
         o(" cvt.u64.u32 %%rd16,%s;", k0);
         for (int e = 0; e < EA; e++) {
@@ -979,6 +1019,16 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
         for (int i = 0; i < ESA; i++) {
             o(" add.u32 %%r43,%%r42,%%ja%d; setp.lt.u32 %%p2,%%r43,%%r4; mul.wide.u32 %%rd17,%%r42,8; add.u64 %%rd17,%%gsa%d,%%rd17;", i, i);
             o(" mov.f32 %%ya%d,0f00000000; mov.f32 %%ya%d,0f00000000; @%%p2 ld.global.nc.v2.f32 {%%ya%d,%%ya%d},[%%rd17];", i * 2, i * 2 + 1, i * 2, i * 2 + 1);
+        }
+        if (raw) {   // each row's blocks of this K step: 8 chunks of 16 bytes from the aligned address at or below them
+            if (q3) o(" shr.u32 %%qw20,%s,8; mul.lo.u32 %%qw20,%%qw20,110; shr.u32 %%qw17,%s,7; and.b32 %%qw17,%%qw17,1; cvt.u64.u32 %%rd16,%%qw20;", k0, k0);   // block bytes, half (kept for sstore)
+            else o(" shr.u32 %%qw20,%s,5; mul.lo.u32 %%qw20,%%qw20,%d; cvt.u64.u32 %%rd16,%%qw20;", k0, BB);   // first block's bytes (kept for sstore)
+            for (int e = 0; e < EB; e++) {
+                int x = (EA + e) * 4;
+                o(" add.u64 %%rd17,%%gb%d,%%rd16; and.b64 %%rd17,%%rd17,-16; cvt.u64.u32 %%rd18,%%cb%d; add.u64 %%rd17,%%rd17,%%rd18;", e, e);
+                o(" mov.b32 %%x%d,0; mov.b32 %%x%d,0; mov.b32 %%x%d,0; mov.b32 %%x%d,0; @%%vb%d ld.global.nc.v4.b32 {%%x%d,%%x%d,%%x%d,%%x%d},[%%rd17];", x, x + 1, x + 2, x + 3, e, x, x + 1, x + 2, x + 3);
+            }
+            return;
         }
         for (int i = 0; i < ESB; i++) {
             if (qk) {   // record of this block: [d, dmin, 8 x (sc, m)] -> (sc*d, m*dmin)
@@ -1006,15 +1056,65 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     };
     auto sstore = [&]() {
         for (int e = 0; e < EA; e++) o(" st.shared.v4.b32 [%%rd9+%d],{%%x%d,%%x%d,%%x%d,%%x%d};", e * (T / CA) * SA, e * 4, e * 4 + 1, e * 4 + 2, e * 4 + 3);
-        for (int e = 0; e < EB; e++) { int x = (EA + e) * 4; o(" @%%vs%d st.shared.v4.b32 [%%sb%d],{%%x%d,%%x%d,%%x%d,%%x%d};", e, e, x, x + 1, x + 2, x + 3); }
+        if (q3) {   // this unit's words from its raw row: hmask and qs columns (16 bytes + 1 word for the shift), scales, d
+            o(" cvt.u64.u32 %%rd16,%%qw20; add.u64 %%qa1,%%qa0,%%rd16; cvt.u32.u64 %%qw18,%%qa1; and.b32 %%qw18,%%qw18,15; and.b32 %%qw21,%%qw18,12; and.b32 %%qw18,%%qw18,3; shl.b32 %%qw18,%%qw18,3;");   // block offset in its 16 bytes: words, shift
+            o(" cvt.u64.u32 %%qa2,%%qw21; add.u64 %%qa2,%%qa3,%%qa2; and.b32 %%qw22,%%r12,1; shl.b32 %%qw22,%%qw22,4; cvt.u64.u32 %%qa1,%%qw22; add.u64 %%qa1,%%qa2,%%qa1;");   // qa2 block words, qa1 + column
+            for (int i = 0; i < 5; i++) o(" ld.shared.b32 %%qw%d,[%%qa1+%d];", i, i * 4);
+            o(" shl.b32 %%qw22,%%qw17,5; cvt.u64.u32 %%rd18,%%qw22; add.u64 %%qa1,%%qa1,%%rd18;");   // qs column of this half: +32 + half * 32
+            for (int i = 0; i < 5; i++) o(" ld.shared.b32 %%qw%d,[%%qa1+%d];", 5 + i, 32 + i * 4);
+            for (int i = 0; i < 4; i++) o(" ld.shared.b32 %%qw%d,[%%qa2+%d];", 10 + i, 96 + i * 4);
+            o(" ld.shared.b32 %%qw14,[%%qa2+108]; shr.u32 %%qw14,%%qw14,%%qw18;");   // d in the low half
+            for (int i = 0; i < 4; i++) o(" shf.r.clamp.b32 %%qv%d,%%qw%d,%%qw%d,%%qw18; shf.r.clamp.b32 %%qv%d,%%qw%d,%%qw%d,%%qw18;", i, i, i + 1, 4 + i, 5 + i, 6 + i);   // hmask, qs
+            o(" shl.b32 %%qw16,%%qw17,2;");   // half * 4: the hmask bit of block j is half * 4 + j
+            for (int j = 0; j < 4; j++) {
+                o(" add.u32 %%qw19,%%qw16,%d;", j);
+                for (int i = 0; i < 4; i++)   // (low 2 bits | high bit << 2) - 4 per byte: (q + 0x7C) ^ 0x80
+                    o(" shr.u32 %%r36,%%qv%d,%d; and.b32 %%r36,%%r36,0x03030303; shr.u32 %%r37,%%qv%d,%%qw19; and.b32 %%r37,%%r37,0x01010101; shl.b32 %%r37,%%r37,2; or.b32 %%r36,%%r36,%%r37; add.u32 %%r36,%%r36,0x7C7C7C7C; xor.b32 %%x%d,%%r36,0x80808080;",
+                      4 + i, 2 * j, i, i);
+                o(" st.shared.v4.b32 [%%qa4+%d],{%%x0,%%x1,%%x2,%%x3};", j * 32);
+            }
+            // scales: k = half * 8 + 2j + column; 6 bits = nibble (byte k & 7, high nibble when k >= 8) | 2 bits of byte 8 + (k & 3) at 2 (k >> 2)
+            for (int i = 0; i < 3; i++) o(" shf.r.clamp.b32 %%qv%d,%%qw%d,%%qw%d,%%qw18;", i, 10 + i, 11 + i);
+            o(" mov.b32 {%%h0,%%h1},%%qw14; cvt.f32.f16 %%qf0,%%h0; and.b32 %%qw19,%%r12,1; shl.b32 %%qw19,%%qw19,3; add.u32 %%qw19,%%qw19,%%qw16;");   // d; nibble position 8 column + 4 half
+            for (int j = 0; j < 4; j++) {
+                o(" add.u32 %%r36,%%qw19,%d; bfe.u32 %%r37,%%qv%d,%%r36,4; add.u32 %%r36,%%r36,%d; bfe.u32 %%r38,%%qv2,%%r36,2; shl.b32 %%r38,%%r38,4; or.b32 %%r37,%%r37,%%r38; sub.s32 %%r37,%%r37,32;",
+                  16 * (j & 1), j < 2 ? 0 : 1, 2 * (j >> 1));
+                o(" cvt.rn.f32.s32 %%qf1,%%r37; mul.f32 %%qf1,%%qf1,%%qf0; st.shared.f32 [%%qa5+%d],%%qf1;", j * 8);
+            }
+        }
+        if (lut) {   // blocks 2 * half and 2 * half + 1 of this unit's row: scale, then 16 code bytes -> 32 int8 through the table
+            o(" cvt.u64.u32 %%rd16,%%qw20; add.u64 %%qa1,%%qa0,%%rd16; cvt.u32.u64 %%qw18,%%qa1; and.b32 %%qw18,%%qw18,15; and.b32 %%qw22,%%r12,1; mad.lo.u32 %%qw18,%%qw22,%d,%%qw18;", 2 * BB);
+            for (int bb = 0; bb < 2; bb++) {
+                o(" add.u32 %%qw21,%%qw18,%d; cvt.u64.u32 %%rd18,%%qw21; add.u64 %%rd18,%%qa3,%%rd18;", bb * BB);
+                if (mx) o(" ld.shared.u8 %%qw14,[%%rd18]; max.u32 %%qw14,%%qw14,1; sub.u32 %%qw14,%%qw14,1; shl.b32 %%qw14,%%qw14,23; mov.b32 %%qf0,%%qw14;");   // 2^(e - 128)
+                else o(" ld.shared.u16 %%qw14,[%%rd18]; mov.b32 {%%h0,%%h1},%%qw14; cvt.f32.f16 %%qf0,%%h0;");
+                o(" st.shared.f32 [%%qa5+%d],%%qf0;", bb * 4);
+                o(" add.u32 %%qw22,%%qw21,%d; and.b32 %%qw23,%%qw22,-4; and.b32 %%qw22,%%qw22,3; shl.b32 %%qw22,%%qw22,3; cvt.u64.u32 %%rd18,%%qw23; add.u64 %%rd18,%%qa3,%%rd18;", QO);
+                for (int i = 0; i < 5; i++) o(" ld.shared.b32 %%qw%d,[%%rd18+%d];", i, i * 4);
+                for (int i = 0; i < 4; i++) o(" shf.r.clamp.b32 %%qv%d,%%qw%d,%%qw%d,%%qw22;", i, i, i + 1);
+                for (int w = 0; w < 8; w++) {   // byte indices (low nibbles: values 0..15, high: 16..31) -> table bytes
+                    if (w < 4) o(" and.b32 %%r40,%%qv%d,0x0F0F0F0F;", w);
+                    else o(" shr.u32 %%r40,%%qv%d,4; and.b32 %%r40,%%r40,0x0F0F0F0F;", w - 4);
+                    o(" and.b32 %%r36,%%r40,0x07070707; shr.u32 %%r37,%%r36,4; or.b32 %%r36,%%r36,%%r37; and.b32 %%r37,%%r36,0xFF; shr.u32 %%r38,%%r36,8; and.b32 %%r38,%%r38,0xFF00; or.b32 %%r37,%%r37,%%r38;");
+                    o(" prmt.b32 %%r38,%%qk0,%%qk1,%%r37; prmt.b32 %%r39,%%qk2,%%qk3,%%r37; shr.u32 %%r37,%%r40,3; and.b32 %%r37,%%r37,0x01010101; mul.lo.u32 %%r37,%%r37,255;");
+                    o(" not.b32 %%r36,%%r37; and.b32 %%r38,%%r38,%%r36; and.b32 %%r39,%%r39,%%r37; or.b32 %%x%d,%%r38,%%r39;", w);
+                }
+                o(" st.shared.v4.b32 [%%qa4+%d],{%%x0,%%x1,%%x2,%%x3}; st.shared.v4.b32 [%%qa4+%d],{%%x4,%%x5,%%x6,%%x7};", bb * 32, bb * 32 + 16);
+            }
+        }
+        for (int e = 0; e < (raw ? 0 : EB); e++) { int x = (EA + e) * 4; o(" @%%vs%d st.shared.v4.b32 [%%sb%d],{%%x%d,%%x%d,%%x%d,%%x%d};", e, e, x, x + 1, x + 2, x + 3); }
         for (int i = 0; i < ESA; i++) o(" st.shared.v2.f32 [%%ssa%d],{%%ya%d,%%ya%d};", i, i * 2, i * 2 + 1);
-        for (int i = 0; i < ESB; i++) {
+        for (int i = 0; i < (raw ? 0 : ESB); i++) {
             if (pair) o(" st.shared.v2.f32 [%%ssb%d],{%%yb%d,%%yb%d};", i, i * 2, i * 2 + 1);
             else o(" st.shared.f32 [%%ssb%d],%%yb%d;", i, i * 2);
         }
     };
+    auto rstore = [&]() {   // raw kinds: the chunks into sR (before the barrier: sR was last read before the previous one)
+        for (int e = 0; e < EB; e++) { int x = (EA + e) * 4; o(" @%%vs%d st.shared.v4.b32 [%%sb%d],{%%x%d,%%x%d,%%x%d,%%x%d};", e, e, x, x + 1, x + 2, x + 3); }
+    };
     o(" mov.u32 %%r32,0;");
     gload("%r32");
+    if (raw) { rstore(); o(" bar.sync 0;"); }
     sstore();
     o(" bar.sync 0;");
     o("LK:");
@@ -1044,15 +1144,16 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
         for (int k = 0; k < NW; k++) {
             int off = ((k / 2) * 8 + k % 2) * SSB + b * WB;
             if (qm) o(" ld.shared.v2.f32 {%%dw%d,%%mw%d},[%%rd10+%d]; neg.f32 %%mw%d,%%mw%d;", k, k, off, k, k);
-            else if (q6) o(" ld.shared.v2.f32 {%%dw%d,%%mw%d},[%%rd10+%d];", k, k, off);   // scales of elements 0..15 and 16..31
+            else if (split) o(" ld.shared.v2.f32 {%%dw%d,%%mw%d},[%%rd10+%d];", k, k, off);   // scales of elements 0..15 and 16..31
             else o(" ld.shared.f32 %%dw%d,[%%rd10+%d];", k, off);
         }
         // one 16-row token fragment at a time: FN int8 mma, then scale into the f32 sums
         for (int mt = 0; mt < FM; mt++) {
             int base = mt * 16 * SA + b * 32;
+            if (mskip) o(" @!%%pfm%d bra.uni SKM%d_%d;", mt, b, mt);
             o(" ld.shared.b32 %%a0,[%%rd12+%d]; ld.shared.b32 %%a1,[%%rd12+%d]; ld.shared.b32 %%a2,[%%rd12+%d]; ld.shared.b32 %%a3,[%%rd12+%d];",
               base, base + 8 * SA, base + 16, base + 8 * SA + 16);
-            if (q6) {   // the two 16-element halves have their own scales: two k16 mma, sums in i[0..] and i[FN*4..]
+            if (split) {   // the two 16-element halves have their own scales: two k16 mma, sums in i[0..] and i[FN*4..]
                 for (int nt = 0; nt < FN; nt++) {
                     const int lo = nt * 4, hi = FN * 4 + nt * 4;
                     o(" mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%%i%d,%%i%d,%%i%d,%%i%d},{%%a0,%%a1},{%%b%d},{%%r0,%%r0,%%r0,%%r0};", lo, lo + 1, lo + 2, lo + 3, nt * 2);
@@ -1065,6 +1166,7 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
                             o(" cvt.rn.f32.s32 %%f0,%%i%d; cvt.rn.f32.s32 %%f1,%%i%d; mul.f32 %%f0,%%f0,%%dw%d; fma.rn.f32 %%f0,%%f1,%%mw%d,%%f0; fma.rn.f32 %%c%d,%%f0,%%dx%d,%%c%d;",
                               ii, FN * 4 + ii, w, w, ci, r, ci);
                         }
+                if (mskip) o("SKM%d_%d:", b, mt);
                 continue;
             }
             for (int nt = 0; nt < FN; nt++)
@@ -1077,9 +1179,11 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
                         o(" cvt.rn.f32.s32 %%f0,%%i%d; mul.f32 %%f0,%%f0,%%dx%d; fma.rn.f32 %%c%d,%%f0,%%dw%d,%%c%d;", ii, r, ci, w, ci);
                         if (qm) o(" fma.rn.f32 %%c%d,%%xs%d,%%mw%d,%%c%d;", ci, r, w, ci);
                     }
+            if (mskip) o("SKM%d_%d:", b, mt);
         }
         o("SKIP%d:", b);
     }
+    if (raw) { o(" @!%%p1 bra NORS;"); rstore(); o("NORS:"); }
     o(" bar.sync 0;");
     o(" @!%%p1 bra EK;");
     sstore();
@@ -1108,6 +1212,9 @@ std::string gx_ptx_tc() {
            gen_mmq("t_mmqg0", 0, kMmqTiles[1], true) + gen_mmq("t_mmqg1", 1, kMmqTiles[1], true) + gen_mmq("t_mmqg2", 2, kMmqTiles[1], true) +
            gen_mmq("t_mmq4", 4, kMmqTiles[0]) + gen_mmq("t_mmqs4", 4, kMmqTiles[1]) + gen_mmq("t_mmqg4", 4, kMmqTiles[1], true) +
            gen_mmq("t_mmq3", 3, kMmqTiles[0]) + gen_mmq("t_mmqg3", 3, kMmqTiles[0], true) +   // 6-bit: big tile only
+           gen_mmq("t_mmq5", 5, kMmqTiles[1]) + gen_mmq("t_mmqs5", 5, kMmqTiles[1]) + gen_mmq("t_mmqg5", 5, kMmqTiles[1], true) +   // Q3_K as stored: small tiles only
+           gen_mmq("t_mmq6", 6, kMmqTiles[1]) + gen_mmq("t_mmqs6", 6, kMmqTiles[1]) + gen_mmq("t_mmqg6", 6, kMmqTiles[1], true) +   // MXFP4
+           gen_mmq("t_mmq7", 7, kMmqTiles[1]) + gen_mmq("t_mmqs7", 7, kMmqTiles[1]) + gen_mmq("t_mmqg7", 7, kMmqTiles[1], true) +   // IQ4_NL
            gen_flash("t_fa64", 64) + gen_flash("t_fa128", 128) + gen_flash("t_fa72", 72) +
            gen_flash_kv("t_fkv64", 64, 64) + gen_flash_kv("t_fkv80", 80, 80) + gen_flash_kv("t_fkv96", 96, 96) + gen_flash_kv("t_fkv128", 128, 128) + gen_flash_kv("t_fkv256", 256, 128) +
            gen_flash_kv("t_fkq64", 64, 64, true) + gen_flash_kv("t_fkq80", 80, 80, true) + gen_flash_kv("t_fkq96", 96, 96, true) + gen_flash_kv("t_fkq128", 128, 128, true) + gen_flash_kv("t_fkq256", 256, 128, true);

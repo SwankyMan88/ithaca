@@ -80,15 +80,15 @@ bool Gx::init(std::string& err) {
     if (tm) {
         void *a = cu().function(tm, "t_lin"), *b = cu().function(tm, "t_nt"), *c = cu().function(tm, "t_nn"), *d = cu().function(tm, "t_conv");
         if (a && b && c && d) { f_lin_ = a; f_nt_ = b; f_nn_ = c; f_conv_ = d; tc_ = true; f_linf_ = cu().function(tm, "t_linf"); f_linq8_ = cu().function(tm, "t_linq8"); f_linh_ = cu().function(tm, "t_linh"); f_linq8h_ = cu().function(tm, "t_linq8h"); f_fa64_ = cu().function(tm, "t_fa64"); f_fa128_ = cu().function(tm, "t_fa128"); f_fa72_ = cu().function(tm, "t_fa72");
-            f_qx_ = cu().function(tm, "t_qx"); f_actq_ = cu().function(tm, "t_actq"); f_anq_ = cu().function(tm, "t_anq"); for (int i = 0; i < 5; i++) { f_mmq_[i] = cu().function(tm, ("t_mmq" + std::to_string(i)).c_str()); f_mmqs_[i] = cu().function(tm, ("t_mmqs" + std::to_string(i)).c_str()); f_mmqg_[i] = cu().function(tm, ("t_mmqg" + std::to_string(i)).c_str()); }
+            f_qx_ = cu().function(tm, "t_qx"); f_actq_ = cu().function(tm, "t_actq"); f_anq_ = cu().function(tm, "t_anq"); for (int i = 0; i < 8; i++) { f_mmq_[i] = cu().function(tm, ("t_mmq" + std::to_string(i)).c_str()); f_mmqs_[i] = cu().function(tm, ("t_mmqs" + std::to_string(i)).c_str()); f_mmqg_[i] = cu().function(tm, ("t_mmqg" + std::to_string(i)).c_str()); }
             if (getenv("ITHACA_KINFO")) {   // registers, spills and shared memory of the int8 matmuls
                 typedef int (__stdcall *FA)(int*, int, void*); FA fa = (FA)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuFuncGetAttribute");
-                const char* nm[] = {"t_mmq0", "t_mmq1", "t_mmq2", "t_mmq3", "t_mmq4", "t_mmqs0", "t_mmqs1", "t_mmqs2", "t_mmqs4"};
+                const char* nm[] = {"t_mmq0", "t_mmq1", "t_mmq2", "t_mmq3", "t_mmq4", "t_mmqs0", "t_mmqs1", "t_mmqs2", "t_mmqs4", "t_mmqs5", "t_mmqg5", "t_mmqg1", "t_mmqs6", "t_mmqg6", "t_mmqs7"};
                 for (const char* n : nm) {
                     void* f = cu().function(tm, n); if (!f || !fa) continue;
                     int regs = 0, local = 0, shared = 0; fa(&regs, 4, f); fa(&local, 3, f); fa(&shared, 1, f);
                     typedef int (__stdcall *FO)(int*, void*, int, size_t); FO fo = (FO)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuOccupancyMaxActiveBlocksPerMultiprocessor");
-                    const bool big = n[5] != 's'; const int kd = n[strlen(n) - 1] - '0'; const int* tl = kMmqTiles[big ? 0 : 1]; int occ = -1;
+                    const bool big = n[5] != 's' && n[5] != 'g' && strcmp(n, "t_mmq5") && strcmp(n, "t_mmq6") && strcmp(n, "t_mmq7"); const int kd = n[strlen(n) - 1] - '0'; const int* tl = kMmqTiles[big ? 0 : 1]; int occ = -1;
                     if (fo) fo(&occ, f, 32 * tl[0] * tl[1], (size_t)0); (void)kd;
                     fprintf(stderr, "[kinfo] %-8s %3d registers, %5d B spilled, %6d B static + %6d B dynamic shared, %d blocks/SM\n", n, regs, local, shared, 0, occ);
                 }
@@ -325,15 +325,15 @@ static void prof_launch(void* fn, unsigned gx_, unsigned gy, unsigned gz, unsign
 void Gx::print_profile() {
     std::map<void*, const char*> nm = {{f_lin_, "linear"}, {f_nt_, "attn QK"}, {f_nn_, "attn PV"}, {f_conv_, "conv"}, {f_gn_, "groupnorm"}, {f_ln_, "layernorm"},
         {f_linf_, "linear*"}, {f_im2col_, "im2col"}, {f_tradd_, "tr-add"}, {f_sm_, "softmax"}, {f_act_, "act"}, {f_axpy_, "add"}, {f_chan_, "chanadd"}, {f_geglu_, "geglu"}, {f_tr_, "transpose"}, {f_up2_, "upsample"}, {f_embed_, "embed"}, {f_linh_, "linear16"}, {f_fa64_, "flash64"}, {f_fa72_, "flash72"}, {f_fa128_, "flash128"}, {f_qx_, "quantx"}, {f_actq_, "act+quant"}, {f_anq_, "add+norm+q"}};
-    static const char* kn[5] = {"q4_0", "q8", "q4m", "q6", "q4k"};
-    static std::string lab[5][3];
-    for (int i = 0; i < 5; i++) {   // the int8 tensor-core matmuls by weight kind: big tiles, small tiles, grouped (MoE)
+    static const char* kn[8] = {"q4_0", "q8", "q4m", "q6", "q4k", "q3k", "mxfp4", "iq4nl"};
+    static std::string lab[8][3];
+    for (int i = 0; i < 8; i++) {   // the int8 tensor-core matmuls by weight kind: big tiles, small tiles, grouped (MoE)
         lab[i][0] = std::string("mmq ") + kn[i]; lab[i][1] = std::string("mmqs ") + kn[i]; lab[i][2] = std::string("mmqg ") + kn[i];
         if (f_mmq_[i]) nm[f_mmq_[i]] = lab[i][0].c_str();
         if (f_mmqs_[i]) nm[f_mmqs_[i]] = lab[i][1].c_str();
         if (f_mmqg_[i]) nm[f_mmqg_[i]] = lab[i][2].c_str();
-        if (f_fkv_[i]) nm[f_fkv_[i]] = "flash kv";
-        if (f_fkq_[i]) nm[f_fkq_[i]] = "flash kv8";
+        if (i < 5 && f_fkv_[i]) nm[f_fkv_[i]] = "flash kv";
+        if (i < 5 && f_fkq_[i]) nm[f_fkq_[i]] = "flash kv8";
     }
     for (auto& kv : g_gxt) printf("    %-10s %8.1f ms  (%ld calls)\n", nm.count(kv.first) ? nm[kv.first] : "?", kv.second.first * 1000, kv.second.second);
     g_gxt.clear();
@@ -429,7 +429,7 @@ bool Gx::act_quantize(uint64_t G, uint64_t U, int M, int K, bool gelu) {
 bool Gx::linear_quant_grouped(uint64_t X, int M, int K, uint64_t S, uint64_t Q, int kind, int N, uint64_t Y,
                               uint64_t off, int E, int maxc, uint64_t s_stride, uint64_t q_stride, bool same_x) {
     uint64_t XQ, XD;
-    if (kind < 0 || kind >= 5 || !f_mmqg_[kind] || !quantize_x(X, M, K, same_x, XQ, XD)) return false;
+    if (kind < 0 || kind >= 8 || !f_mmqg_[kind] || !quantize_x(X, M, K, same_x, XQ, XD)) return false;
     unsigned M_ = M, N_ = N, K_ = K;
     void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_, &off, &q_stride, &s_stride};
     const int* tl = kMmqTiles[kind == 3 ? 0 : 1];
@@ -438,7 +438,7 @@ bool Gx::linear_quant_grouped(uint64_t X, int M, int K, uint64_t S, uint64_t Q, 
     return true;
 }
 bool Gx::linear_quant(uint64_t X, int M, int K, uint64_t S, uint64_t Q, int kind, int N, uint64_t Y, bool same_x) {
-    if (K % 32 || kind < 0 || kind >= 5) return false;   // other kinds (IQ) have no int8 tensor-core kernels
+    if (K % 32 || kind < 0 || kind >= 8 || kind == 5 && K % 256) return false;   // other kinds (IQ) have no int8 tensor-core kernels
     {
         // int8 tensor cores: quantize the activations once, then one pass per weight matrix
         uint64_t XQ, XD;
@@ -446,7 +446,7 @@ bool Gx::linear_quant(uint64_t X, int M, int K, uint64_t S, uint64_t Q, int kind
             unsigned M_ = M, N_ = N, K_ = K;
             void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_};
             static const char* force = getenv("ITHACA_MMQ_TILE");
-            int t = force ? atoi(force) : 1;
+            int t = force && kind < 5 ? atoi(force) : 1;   // kinds 5+ (GGUF blocks as they are) have small tiles only
             void* fn = t ? f_mmqs_[kind] : f_mmq_[kind];
             if (!fn) { t = 0; fn = f_mmq_[kind]; }
             const int bm = 16 * kMmqTiles[t][2] * kMmqTiles[t][0], bn = 8 * kMmqTiles[t][3] * kMmqTiles[t][1];

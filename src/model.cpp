@@ -41,6 +41,17 @@ static size_t gpu_cost(const Lin& l) {
 }
 
 int iq_index(int gtype);
+// Q3_K, MXFP4 and IQ4_NL stay in their GGUF blocks on the GPU; prompts read them as they are (int8 matmul kinds
+// 5, 6, 7) instead of converting them to Q8_0 for every chunk. ITHACA_NO_RAWMMQ=1 goes back to the conversion.
+static int raw_kind_of(int gtype, int cols) {
+    static const bool off = getenv("ITHACA_NO_RAWMMQ") != nullptr;
+    if (off) return -1;
+    return gtype == GT_Q3_K && cols % 256 == 0 ? 5 : gtype == GT_MXFP4 && cols % 32 == 0 ? 6 : gtype == GT_IQ4_NL && cols % 32 == 0 ? 7 : -1;
+}
+static int raw_kind(int gkind, int cols) {
+    static const int k3 = CudaTier::K_IQ + iq_index(GT_Q3_K), kx = CudaTier::K_IQ + iq_index(GT_MXFP4), kn = CudaTier::K_IQ + iq_index(GT_IQ4_NL);
+    return raw_kind_of(gkind == k3 ? GT_Q3_K : gkind == kx ? GT_MXFP4 : gkind == kn ? GT_IQ4_NL : -1, cols);
+}
 static const int kExpChunk = 8;   // IQ experts converted to Q8_0 this many at a time for prompts
 static std::atomic<int> s_loaded{0};   // models loaded right now (the chat model, a draft): they share CudaTier's scratch
 
@@ -300,7 +311,7 @@ bool Model::load(const std::wstring& path, const LoadOpts& o, std::string& err) 
         w16_plan_ = 0;
         for (auto& L : layers_)   // IQ / MXFP4 experts: prompts convert one stacked matrix at a time to Q8_0 (scratch)
             for (Lin* l : {&L.gate_exps, &L.up_exps, &L.down_exps})
-                if (l->t && iq_index(l->t->type) >= 0) w16_plan_ = std::max<int64_t>(w16_plan_, (int64_t)l->rows / hp.n_expert * kExpChunk * (l->cols / 32) * 34 + 256);
+                if (l->t && iq_index(l->t->type) >= 0 && raw_kind_of(l->t->type, l->cols) < 0) w16_plan_ = std::max<int64_t>(w16_plan_, (int64_t)l->rows / hp.n_expert * kExpChunk * (l->cols / 32) * 34 + 256);
         vram_budget -= act + w16_plan_ + (64ll << 20);
         if (o.vram_mb < 0) {   // a model that only misses by the headroom runs all on the GPU with a smaller one (a layer on the CPU halves the speed)
             int64_t need = gpu_cost(out_);
@@ -1303,10 +1314,11 @@ bool Model::moe_grouped(Layer& L, int n) {
     unsigned d = hp.n_embd, ff = hp.n_ff_exp, tot = (unsigned)(n * K);
     // check first: the router kernel overwrites the logits, so a fallback after it would route wrongly.
     // IQ / MXFP4 experts: each stacked matrix goes to the Q8_0 layout once (scratch dW16_), then the same grouped kernels.
-    auto ok_kind = [&](const Lin& l) { return l.gkind >= CudaTier::K_IQ ? gx().can_group(CudaTier::K_Q8_0) : gx().can_group(l.gkind); };
+    auto native = [&](const Lin& l) { const int rk = raw_kind(l.gkind, l.cols); return rk > 0 && gx().can_group(rk); };
+    auto ok_kind = [&](const Lin& l) { return native(l) || (l.gkind >= CudaTier::K_IQ ? gx().can_group(CudaTier::K_Q8_0) : gx().can_group(l.gkind)); };
     if (!ok_kind(L.gate_exps) || !ok_kind(L.up_exps) || !ok_kind(L.down_exps)) return false;
     for (const Lin* l : {&L.gate_exps, &L.up_exps, &L.down_exps})
-        if (l->gkind >= CudaTier::K_IQ) {
+        if (l->gkind >= CudaTier::K_IQ && !native(*l)) {
             const size_t nblk = (size_t)l->rows / E * std::min(E, kExpChunk) * (l->cols / 32), need = (nblk * 2 + 255) / 256 * 256 + nblk * 32;
             if (need > w16_cap_) { cu.sync(); if (dW16_) cu.free(dW16_); dW16_ = cu.alloc(need); w16_cap_ = dW16_ ? need : 0; }
             if (!dW16_) return false;
@@ -1314,6 +1326,10 @@ bool Model::moe_grouped(Layer& L, int n) {
     if (!cu.moe_route(dR_, n, E, K, hp.expert_norm, hp.res_scale * hp.exp_scale, dIdx_, dWt_, dOff_, dSI_, dSW_, dInv_)) return false;
     auto grouped = [&](const Lin& l, uint64_t x, unsigned K_, unsigned N, uint64_t y, bool same_x) {
         const size_t nb = l.cols / 32, R = l.rows / E;
+        if (native(l)) {   // Q3_K / MXFP4 / IQ4_NL: the stacked GGUF blocks as they are, one launch
+            const uint64_t Wq = l.dptr.load();
+            return gx().linear_quant_grouped(x, tot, K_, Wq, Wq, raw_kind(l.gkind, l.cols), N, y, dOff_, E, n, 0, R * gtype_row_bytes(l.t->type, l.cols), same_x);
+        }
         if (l.gkind >= CudaTier::K_IQ) {   // a few experts at a time through the Q8_0 scratch (rows come from the absolute offsets)
             const size_t rb = gtype_row_bytes(l.t->type, l.cols);
             for (int e0 = 0; e0 < E; e0 += kExpChunk) {
@@ -1468,6 +1484,10 @@ void Model::mla_cpu(Layer& L, int n) {
 
 // Prompt batches go through the int8 tensor-core kernels; single tokens use the dp4a kernels.
 void Model::mmq(uint64_t W, uint64_t qoff, int kind, uint64_t x, int n, int cols, int rows, uint64_t y, bool same_x) {
+    {
+        const int rk = n >= 16 && tc_prefill_ ? raw_kind(kind, cols) : -1;
+        if (rk > 0 && gx().can_mmq(rk) && gx().linear_quant(x, n, cols, W, W, rk, rows, y, same_x)) return;
+    }
     if (kind >= CudaTier::K_IQ && n >= 16 && tc_prefill_ && gx().can_mmq(CudaTier::K_Q8_0)) {
         // IQ prompts: the matrix goes to the Q8_0 layout once, then the int8 tensor-core matmul
         const size_t nblk = (size_t)rows * (cols / 32), qo = (nblk * 2 + 255) / 256 * 256, need = qo + nblk * 32;
@@ -2140,10 +2160,14 @@ int quant_selftest(const std::wstring& path) {
     std::vector<int> seen;
     for (auto& t : g.tensors) {
         static const bool layer0 = getenv("ITHACA_MMBENCH") && !strcmp(getenv("ITHACA_MMBENCH"), "layer");   // every matrix of block 0
-        if (t.nd != 2 || !CudaTier::can_load(t.type)) continue;
+        if ((t.nd != 2 && t.nd != 3) || !CudaTier::can_load(t.type)) continue;   // 3-D: expert 0 of a stack
         if (layer0 ? t.name.rfind("blk.0.", 0) != 0 : std::find(seen.begin(), seen.end(), t.type) != seen.end()) continue;
         seen.push_back(t.type);
         int cols = (int)t.ne[0], rows = (int)std::min<int64_t>(t.ne[1], getenv("ITHACA_QT_ROWS") ? atoi(getenv("ITHACA_QT_ROWS")) : 512);
+        if (getenv("ITHACA_QT_COLS") && t.ne[0] % 256 == 0) {   // the same blocks read as a matrix of another width (rows of odd block counts)
+            const int c2 = atoi(getenv("ITHACA_QT_COLS"));
+            if (c2 > 0 && c2 % 256 == 0) { rows = (int)std::min<int64_t>(t.ne[0] * t.ne[1] / c2, rows); cols = c2; }
+        }
         size_t nbytes = gtype_row_bytes(t.type, cols) * rows;
         int kind; uint64_t qoff;
         uint64_t W = cu.load_weight(fh, (uint64_t)(t.data - g.base), nbytes, t.type, rows, cols, kind, qoff);
@@ -2171,6 +2195,33 @@ int quant_selftest(const std::wstring& path) {
             double e2 = std::sqrt(n2 / std::max(d2, 1e-30));
             printf("  %-6s %-28s %d tokens: %s rel.err %.5f  %s\n", gtype_name(t.type), t.name.c_str(), T, ran ? "ran," : "LAUNCH FAILED,", e2, ran && e2 < 0.02 ? "OK" : "BAD");
         }
+        {   // a prompt chunk through the int8 tensor-core matmuls, as Model::mmq picks them (Q3_K also through Q8_0)
+            std::string ge; if (!gx().ok()) gx().init(ge);
+            const int T = 64; std::vector<float> X((size_t)T * cols), Y((size_t)T * rows);
+            for (auto& v : X) { s = s * 1664525 + 1013904223; v = ((s >> 8) & 0xFFFF) / 32768.f - 1.f; }
+            uint64_t dX = cu.alloc(X.size() * 4), dY = cu.alloc(Y.size() * 4);
+            const size_t nblk = (size_t)rows * (cols / 32), qo = (nblk * 2 + 255) / 256 * 256;
+            uint64_t dQ8 = kind >= CudaTier::K_IQ ? cu.alloc(qo + nblk * 32) : 0;
+            cu.htod(dX, X.data(), X.size() * 4);
+            auto check = [&](const char* how, bool ran) {
+                if (!ran) { printf("  %-6s %-28s prompt %-8s: no kernel\n", gtype_name(t.type), t.name.c_str(), how); return; }
+                cu.dtoh(Y.data(), dY, Y.size() * 4);
+                double n2 = 0, d2 = 0;
+                for (int r = 0; r < rows; r++) {
+                    dequant_row(t.type, t.data + r * gtype_row_bytes(t.type, cols), row.data(), cols);
+                    for (int k = 0; k < T; k++) { double a = 0; for (int c2 = 0; c2 < cols; c2++) a += (double)row[c2] * X[(size_t)k * cols + c2]; double gv = Y[(size_t)k * rows + r]; n2 += (gv - a) * (gv - a); d2 += a * a; }
+                }
+                const double e3 = std::sqrt(n2 / std::max(d2, 1e-30));
+                printf("  %-6s %-28s prompt %-8s: rel.err %.5f  %s\n", gtype_name(t.type), t.name.c_str(), how, e3, e3 < 0.02 ? "OK" : "BAD");
+            };
+            if (kind < CudaTier::K_IQ) check("int8", gx().can_mmq(kind) && gx().linear_quant(dX, T, cols, W, W + qoff, kind, rows, dY));
+            else {
+                const int rk = raw_kind_of(t.type, cols);
+                if (rk > 0) check("native", gx().can_mmq(rk) && gx().linear_quant(dX, T, cols, W, W, rk, rows, dY));
+                check("via Q8_0", dQ8 && cu.iq_to_q8(W, kind, cols, rows, dQ8, dQ8 + qo) && gx().linear_quant(dX, T, cols, dQ8, dQ8 + qo, CudaTier::K_Q8_0, rows, dY));
+            }
+            cu.free(dX); cu.free(dY); if (dQ8) cu.free(dQ8);
+        }
         if (getenv("ITHACA_PPBENCH")) {   // full-size tensor, a 512-token prompt through the int8 tensor-core matmul
             int R = (int)t.ne[1]; size_t nb2 = gtype_row_bytes(t.type, cols) * R; int k2; uint64_t q2;
             uint64_t W2 = cu.load_weight(fh, (uint64_t)(t.data - g.base), nb2, t.type, R, cols, k2, q2);
@@ -2178,9 +2229,10 @@ int quant_selftest(const std::wstring& path) {
             const int M = 512; uint64_t X = cu.alloc((size_t)M * cols * 4), Y = cu.alloc((size_t)M * R * 4);
             std::vector<float> hx((size_t)M * cols); for (auto& v : hx) { s = s * 1664525 + 1013904223; v = ((s >> 8) & 0xFFFF) / 32768.f - 1.f; }
             cu.htod(X, hx.data(), hx.size() * 4);
-            if (W2 && X && Y && gx().can_mmq(k2) && gx().linear_quant(X, M, cols, W2, W2 + q2, k2, R, Y)) {
+            const int rk2 = raw_kind_of(t.type, cols), kk = rk2 > 0 ? rk2 : k2; const uint64_t S2 = rk2 > 0 ? W2 : W2 + q2;
+            if (W2 && X && Y && gx().can_mmq(kk) && gx().linear_quant(X, M, cols, W2, S2, kk, R, Y)) {
                 cu.sync(); const int it = 20; double t0 = now_sec();
-                for (int i = 0; i < it; i++) gx().linear_quant(X, M, cols, W2, W2 + q2, k2, R, Y, true);
+                for (int i = 0; i < it; i++) gx().linear_quant(X, M, cols, W2, S2, kk, R, Y, true);
                 cu.sync(); double us = (now_sec() - t0) / it * 1e6;
                 printf("      prompt 512 x %d x %d: %8.1f us  %.1f TOPS\n", R, cols, us, 2.0 * M * R * cols / (us * 1e6));
             } else printf("      prompt: no int8 tensor-core path for this type\n");
