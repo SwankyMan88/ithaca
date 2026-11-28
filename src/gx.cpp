@@ -6,7 +6,7 @@
 
 std::string gx_ptx();
 std::string gx_ptx_tc();
-extern const int kMmqTiles[2][4];
+extern const int kMmqTiles[3][4];
 
 Gx& gx() { static Gx g; return g; }
 static void prof_launch(void* fn, unsigned gx_, unsigned gy, unsigned gz, unsigned b, unsigned sh, void** a);
@@ -80,7 +80,7 @@ bool Gx::init(std::string& err) {
     if (tm) {
         void *a = cu().function(tm, "t_lin"), *b = cu().function(tm, "t_nt"), *c = cu().function(tm, "t_nn"), *d = cu().function(tm, "t_conv");
         if (a && b && c && d) { f_lin_ = a; f_nt_ = b; f_nn_ = c; f_conv_ = d; tc_ = true; f_linf_ = cu().function(tm, "t_linf"); f_linq8_ = cu().function(tm, "t_linq8"); f_linh_ = cu().function(tm, "t_linh"); f_linq8h_ = cu().function(tm, "t_linq8h"); f_fa64_ = cu().function(tm, "t_fa64"); f_fa128_ = cu().function(tm, "t_fa128"); f_fa72_ = cu().function(tm, "t_fa72");
-            f_qx_ = cu().function(tm, "t_qx"); f_actq_ = cu().function(tm, "t_actq"); f_anq_ = cu().function(tm, "t_anq"); for (int i = 0; i < 8; i++) { f_mmq_[i] = cu().function(tm, ("t_mmq" + std::to_string(i)).c_str()); f_mmqs_[i] = cu().function(tm, ("t_mmqs" + std::to_string(i)).c_str()); f_mmqg_[i] = cu().function(tm, ("t_mmqg" + std::to_string(i)).c_str()); }
+            f_qx_ = cu().function(tm, "t_qx"); f_actq_ = cu().function(tm, "t_actq"); f_anq_ = cu().function(tm, "t_anq"); for (int i = 0; i < 8; i++) { f_mmq_[i] = cu().function(tm, ("t_mmq" + std::to_string(i)).c_str()); f_mmqs_[i] = cu().function(tm, ("t_mmqs" + std::to_string(i)).c_str()); f_mmqg_[i] = cu().function(tm, ("t_mmqg" + std::to_string(i)).c_str()); f_mmqt_[i] = cu().function(tm, ("t_mmqt" + std::to_string(i)).c_str()); }
             if (getenv("ITHACA_KINFO")) {   // registers, spills and shared memory of the int8 matmuls
                 typedef int (__stdcall *FA)(int*, int, void*); FA fa = (FA)GetProcAddress(GetModuleHandleA("nvcuda.dll"), "cuFuncGetAttribute");
                 const char* nm[] = {"t_mmq0", "t_mmq1", "t_mmq2", "t_mmq3", "t_mmq4", "t_mmqs0", "t_mmqs1", "t_mmqs2", "t_mmqs4", "t_mmqs5", "t_mmqg5", "t_mmqg1", "t_mmqs6", "t_mmqg6", "t_mmqs7", "t_mmqs3"};
@@ -314,7 +314,7 @@ void Gx::weights_end() {
 
 // ---------------- ops ----------------
 // ITHACA_GXPROF=1: time every kernel (synchronizes after each launch).
-extern const int kMmqTiles[2][4];
+extern const int kMmqTiles[3][4];
 static bool g_gxprof = getenv("ITHACA_GXPROF") != nullptr;
 static std::map<void*, std::pair<double, long>> g_gxt;
 static void prof_launch(void* fn, unsigned gx_, unsigned gy, unsigned gz, unsigned b, unsigned sh, void** a) {
@@ -447,7 +447,11 @@ bool Gx::linear_quant(uint64_t X, int M, int K, uint64_t S, uint64_t Q, int kind
             void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_};
             static const char* force = getenv("ITHACA_MMQ_TILE");
             int t = force && kind < 5 ? atoi(force) : 1;   // kinds 5+ (GGUF blocks as they are) have small tiles only
-            void* fn = t ? f_mmqs_[kind] : f_mmq_[kind];
+            // a grid under 1.5 waves of the 128 x 64 tiles (2 per SM; small k / v matrices): 64-token tiles, twice the blocks.
+            // Not for 6-bit weights (their split math gains nothing from it), nor bigger grids (measured slower).
+            static const bool no_t64 = getenv("ITHACA_NO_TILE64") != nullptr;
+            if (!force && !no_t64 && f_mmqt_[kind] && kind != 3 && (int64_t)((N + 63) / 64) * ((M + 127) / 128) * 2 < 3ll * 2 * sms_) t = 2;
+            void* fn = t == 2 ? f_mmqt_[kind] : t ? f_mmqs_[kind] : f_mmq_[kind];
             if (!fn) { t = 0; fn = f_mmq_[kind]; }
             const int bm = 16 * kMmqTiles[t][2] * kMmqTiles[t][0], bn = 8 * kMmqTiles[t][3] * kMmqTiles[t][1];
             prof_launch(fn, (N + bn - 1) / bn, (M + bm - 1) / bm, 1, 32 * kMmqTiles[t][0] * kMmqTiles[t][1], 0, a);

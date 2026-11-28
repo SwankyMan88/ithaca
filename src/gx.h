@@ -144,7 +144,7 @@ private:
     std::unordered_map<uint64_t, uint64_t> q8scale_;   // int8 weight ptr -> f32 row scales
     uint64_t qtmp_ = 0; size_t qtmp_cap_ = 0;
     void *f_linq8_ = nullptr, *f_q8row_ = nullptr, *f_linh_ = nullptr, *f_linq8h_ = nullptr, *f_fa64_ = nullptr, *f_fa128_ = nullptr, *f_fa72_ = nullptr, *f_fkv_[5] = {}, *f_fkq_[5] = {};
-    void *f_anq_ = nullptr, *f_actq_ = nullptr, *f_qx_ = nullptr, *f_mmq_[8] = {}, *f_mmqs_[8] = {}, *f_mmqg_[8] = {};   // int8 prompt matmuls: big and small tiles
+    void *f_anq_ = nullptr, *f_actq_ = nullptr, *f_qx_ = nullptr, *f_mmq_[8] = {}, *f_mmqs_[8] = {}, *f_mmqg_[8] = {}, *f_mmqt_[8] = {};   // int8 prompt matmuls: big and small tiles
     int sms_ = 28;
     uint64_t xq_ = 0, xq_src_ = 0; size_t xq_cap_ = 0; int xq_m_ = 0, xq_k_ = 0;   // int8 prompt activations + their block scales
     bool half_ = false;

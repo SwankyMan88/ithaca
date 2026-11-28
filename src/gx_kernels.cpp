@@ -8,8 +8,9 @@ std::string gx_ptx_tc();
 // int8 prompt matmul tiles {warps along tokens, warps along weight rows, 16-token and 8-row mma fragments per warp}:
 // [0] 128 x 128, kept for 6-bit weights; [1] 128 tokens x 64 rows, the fastest measured everywhere else. gx.cpp sizes grids from these.
 // Every shape must give at least one weight scale per thread: BN * 4 >= 32 * WM * WN.
-extern const int kMmqTiles[2][4] = {{2, 4, 4, 4}, {2, 2, 4, 4}};
-static const int kMmqRegs = 0;   // register cap for the int8 matmuls (0 = none)
+// [2] 64 tokens x 64 rows: twice the blocks of [1], for matrices too small to fill the GPU a few times over.
+extern const int kMmqTiles[3][4] = {{2, 4, 4, 4}, {2, 2, 4, 4}, {2, 2, 2, 4}};
+static const int kMmqRegs = 0;   // register cap for the int8 matmuls (0 = none; 168 for 3 blocks per SM spills and is ~40% slower)
 
 namespace {
 std::string gen_gemm_tc(const char* name, int mode);
@@ -1220,6 +1221,8 @@ std::string gx_ptx_tc() {
            gen_mmq("t_mmq5", 5, kMmqTiles[1]) + gen_mmq("t_mmqs5", 5, kMmqTiles[1]) + gen_mmq("t_mmqg5", 5, kMmqTiles[1], true) +   // Q3_K as stored: small tiles only
            gen_mmq("t_mmq6", 6, kMmqTiles[1]) + gen_mmq("t_mmqs6", 6, kMmqTiles[1]) + gen_mmq("t_mmqg6", 6, kMmqTiles[1], true) +   // MXFP4
            gen_mmq("t_mmq7", 7, kMmqTiles[1]) + gen_mmq("t_mmqs7", 7, kMmqTiles[1]) + gen_mmq("t_mmqg7", 7, kMmqTiles[1], true) +   // IQ4_NL
+           gen_mmq("t_mmqt0", 0, kMmqTiles[2]) + gen_mmq("t_mmqt1", 1, kMmqTiles[2]) + gen_mmq("t_mmqt2", 2, kMmqTiles[2]) +
+           gen_mmq("t_mmqt4", 4, kMmqTiles[2]) + gen_mmq("t_mmqt5", 5, kMmqTiles[2]) + gen_mmq("t_mmqt6", 6, kMmqTiles[2]) + gen_mmq("t_mmqt7", 7, kMmqTiles[2]) +   // 64-token tiles
            gen_flash("t_fa64", 64) + gen_flash("t_fa128", 128) + gen_flash("t_fa72", 72) +
            gen_flash_kv("t_fkv64", 64, 64) + gen_flash_kv("t_fkv80", 80, 80) + gen_flash_kv("t_fkv96", 96, 96) + gen_flash_kv("t_fkv128", 128, 128) + gen_flash_kv("t_fkv256", 256, 128) +
            gen_flash_kv("t_fkq64", 64, 64, true) + gen_flash_kv("t_fkq80", 80, 80, true) + gen_flash_kv("t_fkq96", 96, 96, true) + gen_flash_kv("t_fkq128", 128, 128, true) + gen_flash_kv("t_fkq256", 256, 128, true);
