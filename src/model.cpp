@@ -506,11 +506,11 @@ void Model::upload_small(Layer& L) {
 // copy the layer to the GPU (the conversion kernels of the loader, one layer at a time into one slot) and run it
 // there than to do 512 tokens of matmuls on the CPU. Its K/V go to a temporary fp16 cache: the earlier positions
 // from the host cache, the chunk's new rows back into it afterwards, so decoding on the CPU later sees them.
-// Not for state layers (their state lives on the host) and latent attention.
+// Latent attention (DeepSeek) streams too: its heads are expanded into the ordinary K/V layout.
 bool Model::streamable(Layer& L) {
     // state layers (Mamba, DeltaNet, short conv) take their state along: it goes up before and comes back after.
     // (With the GPU in use at all, their kernels run there: the tier plan keeps such models off the GPU otherwise.)
-    if (L.kva.t || L.state == TIER_GPU) return false;
+    if (L.state == TIER_GPU) return false;
     for (Lin* l : L.lins()) if (l->t && (!CudaTier::can_load(l->t->type) || l->cols % 32)) return false;
     return true;
 }
