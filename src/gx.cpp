@@ -427,11 +427,11 @@ bool Gx::act_quantize(uint64_t G, uint64_t U, int M, int K, bool gelu) {
     return true;
 }
 bool Gx::linear_quant_grouped(uint64_t X, int M, int K, uint64_t S, uint64_t Q, int kind, int N, uint64_t Y,
-                              uint64_t off, int E, int maxc, uint64_t s_stride, uint64_t q_stride, bool same_x) {
+                              uint64_t off, int E, int maxc, uint64_t s_stride, uint64_t q_stride, bool same_x, uint64_t idx, int Mx) {
     uint64_t XQ, XD;
-    if (kind < 0 || kind >= 8 || !f_mmqg_[kind] || !quantize_x(X, M, K, same_x, XQ, XD)) return false;
+    if (kind < 0 || kind >= 8 || !f_mmqg_[kind] || !quantize_x(X, idx ? Mx : M, K, same_x, XQ, XD)) return false;
     unsigned M_ = M, N_ = N, K_ = K;
-    void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_, &off, &q_stride, &s_stride};
+    void* a[] = {&XQ, &XD, &Q, &S, &Y, &M_, &N_, &K_, &off, &q_stride, &s_stride, &idx};
     const int* tl = kMmqTiles[1];
     const int bm = 16 * tl[2] * tl[0], bn = 8 * tl[3] * tl[1];
     prof_launch(f_mmqg_[kind], (N + bn - 1) / bn, (maxc + bm - 1) / bm, E, 32 * tl[0] * tl[1], 0, a);

@@ -79,7 +79,8 @@ public:
     bool can_mmq(int kind) const { return f_qx_ && f_actq_ && kind >= 0 && kind < 8 && f_mmq_[kind]; }
     bool can_group(int kind) const { return f_qx_ && kind >= 0 && kind < 8 && f_mmqg_[kind]; }
     bool linear_quant_grouped(uint64_t x, int M, int K, uint64_t S, uint64_t Q, int kind, int N, uint64_t y,
-                              uint64_t off, int E, int maxc, uint64_t s_stride, uint64_t q_stride, bool same_x = false);   // same_x: x unchanged since the last call
+                              uint64_t off, int E, int maxc, uint64_t s_stride, uint64_t q_stride, bool same_x = false,   // same_x: x unchanged since the last call
+                              uint64_t idx = 0, int Mx = 0);   // idx: grouped row -> row of x (Mx rows)
     // Chat-engine prompt attention from the fp16 KV cache (causal, grouped heads, optional window / non-causal block).
     bool attn_prefill(uint64_t Q, uint64_t Kc, uint64_t Vc, uint64_t O, int n, int p0, int ldq, int kvd, int heads, int grp, int hd,
                       float scale, int win, int nc, uint64_t Ks = 0, uint64_t Vs = 0, uint64_t sink = 0, float cap = 0);   // Ks/Vs: int8 cache scales; sink: per-head logits

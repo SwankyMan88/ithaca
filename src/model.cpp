@@ -1275,7 +1275,7 @@ void Model::moe_gpu(Layer& L, int n, bool same_x) {
         cu.wsum(dX_, dT_, dWt_, K, d);
         return;
     }
-    if (tc_prefill_ && dMG_ && moe_grouped(L, n)) return;
+    if (tc_prefill_ && dMG_ && moe_grouped(L, n, same_x)) return;
     cu.dtoh(router_.data(), dR_, (size_t)n * E * 4);
     std::vector<std::vector<std::pair<int, float>>> pe;
     route(router_.data(), n, pe);
@@ -1308,7 +1308,7 @@ void Model::moe_gpu(Layer& L, int n, bool same_x) {
 
 // Prompt MoE in one launch per matrix: routing and grouping on the GPU (no host round trip), every expert's rows
 // gathered at once, grouped int8 matmuls (grid z = expert), one atomic scatter back into x.
-bool Model::moe_grouped(Layer& L, int n) {
+bool Model::moe_grouped(Layer& L, int n, bool same_x0) {
     CudaTier& cu = cuda();
     const int E = hp.n_expert, K = std::min(hp.n_expert_used, E);
     unsigned d = hp.n_embd, ff = hp.n_ff_exp, tot = (unsigned)(n * K);
@@ -1324,11 +1324,13 @@ bool Model::moe_grouped(Layer& L, int n) {
             if (!dW16_) return false;
         }
     if (!cu.moe_route(dR_, n, E, K, hp.expert_norm, hp.res_scale * hp.exp_scale, dIdx_, dWt_, dOff_, dSI_, dSW_, dInv_)) return false;
-    auto grouped = [&](const Lin& l, uint64_t x, unsigned K_, unsigned N, uint64_t y, bool same_x) {
+    // gate / up read the tokens through the routing (dSI_: grouped row -> token) instead of a gathered copy
+    static const bool no_idx = getenv("ITHACA_NO_MOEIDX") != nullptr;
+    auto grouped = [&](const Lin& l, uint64_t x, unsigned K_, unsigned N, uint64_t y, bool same_x, uint64_t idx = 0) {
         const size_t nb = l.cols / 32, R = l.rows / E;
         if (native(l)) {   // Q3_K / MXFP4 / IQ4_NL: the stacked GGUF blocks as they are, one launch
             const uint64_t Wq = l.dptr.load();
-            return gx().linear_quant_grouped(x, tot, K_, Wq, Wq, raw_kind(l.gkind, l.cols), N, y, dOff_, E, n, 0, R * gtype_row_bytes(l.t->type, l.cols), same_x);
+            return gx().linear_quant_grouped(x, tot, K_, Wq, Wq, raw_kind(l.gkind, l.cols), N, y, dOff_, E, n, 0, R * gtype_row_bytes(l.t->type, l.cols), same_x, idx, n);
         }
         if (l.gkind >= CudaTier::K_IQ) {   // a few experts at a time through the Q8_0 scratch (rows come from the absolute offsets)
             const size_t rb = gtype_row_bytes(l.t->type, l.cols);
@@ -1336,18 +1338,19 @@ bool Model::moe_grouped(Layer& L, int n) {
                 const int c = std::min(kExpChunk, E - e0);
                 const size_t nblk = (size_t)c * R * nb, qo = (nblk * 2 + 255) / 256 * 256;
                 if (!cu.iq_to_q8(l.dptr.load() + (uint64_t)e0 * R * rb, l.gkind, l.cols, (int)(c * R), dW16_, dW16_ + qo) ||
-                    !gx().linear_quant_grouped(x, tot, K_, dW16_, dW16_ + qo, CudaTier::K_Q8_0, N, y, dOff_ + (uint64_t)e0 * 4, c, n, R * nb * 2, R * nb * 32, same_x || e0 > 0))
+                    !gx().linear_quant_grouped(x, tot, K_, dW16_, dW16_ + qo, CudaTier::K_Q8_0, N, y, dOff_ + (uint64_t)e0 * 4, c, n, R * nb * 2, R * nb * 32, same_x || e0 > 0, idx, n))
                     return false;
             }
             return true;
         }
         const size_t qb = l.gkind == CudaTier::K_Q8_0 ? 32 : l.gkind == CudaTier::K_Q6 ? 24 : 16;
         uint64_t S = l.dptr.load();
-        return gx().linear_quant_grouped(x, tot, K_, S, S + l.gqoff, l.gkind, N, y, dOff_, E, n, CudaTier::scale_bytes(l.gkind, R * nb), R * nb * qb, same_x);
+        return gx().linear_quant_grouped(x, tot, K_, S, S + l.gqoff, l.gkind, N, y, dOff_, E, n, CudaTier::scale_bytes(l.gkind, R * nb), R * nb * qb, same_x, idx, n);
     };
-    cu.ew(CudaTier::GATHER, tot * d, {&dXN_, &dSI_, &dMG_, &d});
+    if (no_idx) cu.ew(CudaTier::GATHER, tot * d, {&dXN_, &dSI_, &dMG_, &d});
     if (L.d_bgate) { unsigned ue = E; cu.ew(CudaTier::ROWEXP, tot, {&dIdx_, &dOff_, &ue}); }   // expert of each grouped row, for the biases
-    if (!grouped(L.gate_exps, dMG_, d, ff, dMF1_, false) || !grouped(L.up_exps, dMG_, d, ff, dMF2_, true)) return false;
+    if (no_idx ? !grouped(L.gate_exps, dMG_, d, ff, dMF1_, false) || !grouped(L.up_exps, dMG_, d, ff, dMF2_, true)
+               : !grouped(L.gate_exps, dXN_, d, ff, dMF1_, same_x0, dSI_) || !grouped(L.up_exps, dXN_, d, ff, dMF2_, true, dSI_)) return false;
     if (L.d_bgate) { cu.ew(CudaTier::XBIAS, tot * ff, {&dMF1_, &L.d_bgate, &dIdx_, &ff}); cu.ew(CudaTier::XBIAS, tot * ff, {&dMF2_, &L.d_bup, &dIdx_, &ff}); }
     const bool fused = !hp.oai && gx().act_quantize(dMF1_, dMF2_, tot, ff, hp.gelu);
     if (!fused) cu.ew(hp.oai ? CudaTier::OAI : hp.gelu ? CudaTier::GELU : CudaTier::SILU, tot * ff, {&dMF1_, &dMF2_});

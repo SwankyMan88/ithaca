@@ -906,7 +906,8 @@ std::string gen_anq(const char* name) {
 // so every byte loaded into shared memory is reused many times (llama.cpp uses 128 x 128 on Ampere).
 // 128-wide K steps; the next step is loaded into registers while the current one computes.
 // grouped: mixture-of-experts form. Grid z = expert e; its tokens are rows off[e]..off[e+1] of X and Y, its
-// weights sit e * stride bytes further on (quants pQs, scales pSs).
+// weights sit e * stride bytes further on (quants pQs, scales pSs). With pIdx, its row r is row pIdx[off[e] + r] of X
+// (the prompt's tokens, quantized once) instead: no gathered copy of the tokens per expert.
 std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = false) {   // tile: warps M, warps N, fragments M, fragments N
     Out o;
     const bool qk = kind == 4, qm = kind == 2 || qk, q4 = kind == 0 || qm, q6 = kind == 3, q3 = kind == 5, mx = kind == 6, nl = kind == 7, lut = mx || nl, raw = q3 || lut, pair = qm || q6 || q3, split = q6 || q3;
@@ -922,7 +923,7 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     const int ESA = BM * NB / T, ESB = BN * NB / T;                // scale entries per thread
     const int NC = FM * FN * 4, NR = FM * 2, NW = FN * 2;          // f32 sums, token rows and weight columns per thread
     o(".visible .entry %s(.param .u64 pX, .param .u64 pXD, .param .u64 pW, .param .u64 pS, .param .u64 pY, .param .u32 pM, .param .u32 pN, .param .u32 pK%s)", name,
-      grouped ? ", .param .u64 pOff, .param .u64 pQs, .param .u64 pSs" : "");
+      grouped ? ", .param .u64 pOff, .param .u64 pQs, .param .u64 pSs, .param .u64 pIdx" : "");
     if (kMmqRegs) o(".maxnreg %d", kMmqRegs);
     o("{");
     o(" .reg .pred %%p<8>; .reg .pred %%va<%d>, %%vb<%d>, %%vs<%d>; .reg .b32 %%cb<%d>; .reg .b64 %%sb<%d>;", EA, EB, EB, EB, EB);
@@ -943,7 +944,8 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     if (grouped) {
         o(" mov.u32 %%r7,%%ctaid.z; ld.param.u64 %%rd19,[pOff]; mul.wide.u32 %%rd20,%%r7,4; add.u64 %%rd19,%%rd19,%%rd20;");
         o(" ld.global.u32 %%r8,[%%rd19]; ld.global.u32 %%r9,[%%rd19+4]; sub.u32 %%r1,%%r9,%%r8;");   // this expert's rows
-        o(" mul.wide.u32 %%rd20,%%r8,%%r3; add.u64 %%rd1,%%rd1,%%rd20; mul.wide.u32 %%rd20,%%r8,%%r4; shl.b64 %%rd20,%%rd20,3; add.u64 %%rd2,%%rd2,%%rd20;");
+        o(" .reg .b64 %%rix<2>; .reg .pred %%pix; ld.param.u64 %%rix0,[pIdx]; setp.ne.u64 %%pix,%%rix0,0;");
+        o(" @!%%pix mul.wide.u32 %%rd20,%%r8,%%r3; @!%%pix add.u64 %%rd1,%%rd1,%%rd20; @!%%pix mul.wide.u32 %%rd20,%%r8,%%r4; @!%%pix shl.b64 %%rd20,%%rd20,3; @!%%pix add.u64 %%rd2,%%rd2,%%rd20;");
         o(" mul.wide.u32 %%rd20,%%r8,%%r2; shl.b64 %%rd20,%%rd20,2; add.u64 %%rd5,%%rd5,%%rd20; cvt.u64.u32 %%rd21,%%r7;");
         o(" ld.param.u64 %%rd20,[pQs]; mul.lo.u64 %%rd20,%%rd20,%%rd21; add.u64 %%rd3,%%rd3,%%rd20;");
         o(" ld.param.u64 %%rd20,[pSs]; mul.lo.u64 %%rd20,%%rd20,%%rd21; add.u64 %%rd4,%%rd4,%%rd20;");
@@ -958,6 +960,7 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     o(" div.u32 %%r18,%%r12,%d; rem.u32 %%r19,%%r12,%d; shl.b32 %%r19,%%r19,4;", CA, CA);
     for (int e = 0; e < EA; e++) {
         o(" add.u32 %%r22,%%r18,%d; add.u32 %%r22,%%r22,%%r16; setp.lt.u32 %%va%d,%%r22,%%r1; min.u32 %%r22,%%r22,%%r5;", e * T / CA, e);
+        if (grouped) o(" @%%pix add.u32 %%r22,%%r22,%%r8; @%%pix mul.wide.u32 %%rix1,%%r22,4; @%%pix add.u64 %%rix1,%%rix0,%%rix1; @%%pix ld.global.nc.u32 %%r22,[%%rix1];");
         o(" mad.lo.u32 %%r23,%%r22,%%r3,%%r19; cvt.u64.u32 %%ga%d,%%r23; add.u64 %%ga%d,%%rd1,%%ga%d;", e, e, e);
     }
     o(" mad.lo.u32 %%r24,%%r18,%d,%%r19; cvt.u64.u32 %%rd9,%%r24; add.u64 %%rd9,%%rd7,%%rd9;", SA);
@@ -986,7 +989,9 @@ std::string gen_mmq(const char* name, int kind, const int* tile, bool grouped = 
     // scale tiles: entry tid + T*i -> row / NB, block j = % NB. Global rows clamped to the matrix.
     for (int i = 0; i < ESA; i++) {
         o(" add.u32 %%r30,%%r12,%d; div.u32 %%r31,%%r30,%d; rem.u32 %%ja%d,%%r30,%d;", i * T, NB, i, NB);
-        o(" add.u32 %%r29,%%r31,%%r16; min.u32 %%r29,%%r29,%%r5; mad.lo.u32 %%r29,%%r29,%%r4,%%ja%d; mul.wide.u32 %%gsa%d,%%r29,8; add.u64 %%gsa%d,%%rd2,%%gsa%d;", i, i, i, i);
+        o(" add.u32 %%r29,%%r31,%%r16; min.u32 %%r29,%%r29,%%r5;");
+        if (grouped) o(" @%%pix add.u32 %%r29,%%r29,%%r8; @%%pix mul.wide.u32 %%rix1,%%r29,4; @%%pix add.u64 %%rix1,%%rix0,%%rix1; @%%pix ld.global.nc.u32 %%r29,[%%rix1];");
+        o(" mad.lo.u32 %%r29,%%r29,%%r4,%%ja%d; mul.wide.u32 %%gsa%d,%%r29,8; add.u64 %%gsa%d,%%rd2,%%gsa%d;", i, i, i, i);
         o(" mov.u64 %%ssa%d,sSA; mul.lo.u32 %%r29,%%r31,%d; mad.lo.u32 %%r37,%%ja%d,8,%%r29; cvt.u64.u32 %%rd14,%%r37; add.u64 %%ssa%d,%%ssa%d,%%rd14;", i, SSA, i, i, i);
     }
     for (int i = 0; i < (raw ? 0 : ESB); i++) {
