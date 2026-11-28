@@ -156,6 +156,21 @@ Tokens per second through the chat API, the same prompts with it off and on:
 
 It's off for mixture-of-experts models: every guessed token needs its own experts, so checking costs more than it saves.
 
+### Models bigger than your GPU
+
+When a model doesn't fit in VRAM, the layers that stay in RAM used to be the slow part. Now a prompt copies each of them to the GPU in turn (from page-locked memory, at full PCIe speed) and runs it there, which is far faster than doing hundreds of tokens of matmuls on the CPU. Generating one token still runs those layers on the CPU, now with AVX2 int8 kernels that read Q2_K to Q6_K weights as they are stored.
+
+Same files and the same number of layers on the GPU as llama.cpp (`-ngl`), on the RTX 3060:
+
+| | Layers on the GPU | Prompt (tokens/s) | Generating |
+|---|---|---|---|
+| Qwen3-Coder 30B-A3B, Q3_K_M (MoE) | 33 of 48 | **625** vs 131 | **45.5** vs 39.4 |
+| Qwen3.8 27B, Q4_0 (DeltaNet hybrid) | 36 of 64 | **337** vs 28 | **5.3** vs 4.4 |
+| Qwen3 14B, Q4_0, with 4 GB of VRAM | 15 of 40 | **544** vs 458 | **8.0** vs 7.4 |
+| Gemma 3 4B, Q4_K_M, with 1.2 GB of VRAM | 6 of 34 | **1,417** vs 1,285 | 22.2 vs 23.0 |
+
+Without a GPU at all, generation is 2–5× faster than in 0.9.2: Gemma 3 4B 3.2 → 16.7 tokens/s, OLMoE 1B-7B 10 → 52, LFM2.5 1.2B 12 → 53.
+
 ### Every quant type
 
 Low-bit files fit bigger models in less VRAM. (This chart is from version 0.9.1; generation is faster now, as above.) Ithaca runs all of them on the GPU at their compact size.
@@ -211,6 +226,7 @@ Not supported yet: DeepSeek V3/R1 (full size), Llama 4, SD3, LoRAs, image-to-vid
 
 - Opening a model only reads its header, so you can type right away while layers move up in the background.
 - Weights reach the GPU through pinned buffers and are converted there by a kernel.
+- Layers that stay in RAM are kept in page-locked memory. A prompt of 32 tokens or more copies them to the GPU one at a time and runs them there (their cache and state go along), so a 512-token prompt on a 30B model that only partly fits takes about a second instead of six.
 - Follow-up messages reuse the cache for the part of the chat that didn't change, and the cache is 8-bit so long chats stay small.
 - When an image or video job needs the GPU, the chat model steps aside and comes back afterwards.
 
@@ -328,6 +344,7 @@ You need MinGW-w64 g++. Run `build.bat`; the result is a single static `Ithaca.e
 src/model.*        transformer, MoE, tier planner, CPU and GPU forward passes
 src/cuda_tier.*    NVIDIA driver wrapper, quantized matmul kernels, weight loader
 src/fuse_kernels.cpp   fused decode kernels (norm + quantize, q/k post-processing, attention combine)
+src/quant*.cpp     CPU kernels: dequantization, AVX2 int8 dot products (Q4_0, Q8_0, Q2_K..Q6_K)
 src/gx*.cpp/h      GPU runtime for the media engines and prompt processing
 src/sd.*, wan.*, tts.*   image, video and speech engines
 src/vision.*       image input (SigLIP encoder for Gemma 3)
@@ -341,7 +358,8 @@ src/main.cpp       HTTP server and CLI;  src/ui.cpp  the web UI
 
 ## Roadmap
 
-- Close the rest of the prompt-speed gap on Gemma 3 and mixture-of-experts models.
+- Close the rest of the prompt-speed gap on Gemma 3, mixture-of-experts and Mamba-hybrid models (native K-quant prompt kernels, a chunked Mamba-2 scan).
+- For mixture-of-experts models bigger than VRAM: attention on the GPU for every layer, only the experts in RAM.
 - Faster gpt-oss prompts; DeepSeek V3 routing.
 - Drafting for mixture-of-experts models, and sliding-window layers that keep only their window in the cache (gpt-oss at 8K context sits right at the edge of 12 GB).
 - SD3, LoRAs, image-to-video; faster Flux and Wan 14B on 12 GB cards.

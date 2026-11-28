@@ -324,7 +324,17 @@ static void prof_launch(void* fn, unsigned gx_, unsigned gy, unsigned gz, unsign
 }
 void Gx::print_profile() {
     std::map<void*, const char*> nm = {{f_lin_, "linear"}, {f_nt_, "attn QK"}, {f_nn_, "attn PV"}, {f_conv_, "conv"}, {f_gn_, "groupnorm"}, {f_ln_, "layernorm"},
-        {f_linf_, "linear*"}, {f_im2col_, "im2col"}, {f_tradd_, "tr-add"}, {f_sm_, "softmax"}, {f_act_, "act"}, {f_axpy_, "add"}, {f_chan_, "chanadd"}, {f_geglu_, "geglu"}, {f_tr_, "transpose"}, {f_up2_, "upsample"}, {f_embed_, "embed"}, {f_linh_, "linear16"}, {f_fa64_, "flash64"}, {f_fa72_, "flash72"}, {f_fa128_, "flash128"}, {f_qx_, "quantx"}, {f_actq_, "act+quant"}, {f_mmq_[0], "mmq q4_0"}, {f_mmq_[1], "mmq q8"}, {f_mmq_[2], "mmq q4_k"}};
+        {f_linf_, "linear*"}, {f_im2col_, "im2col"}, {f_tradd_, "tr-add"}, {f_sm_, "softmax"}, {f_act_, "act"}, {f_axpy_, "add"}, {f_chan_, "chanadd"}, {f_geglu_, "geglu"}, {f_tr_, "transpose"}, {f_up2_, "upsample"}, {f_embed_, "embed"}, {f_linh_, "linear16"}, {f_fa64_, "flash64"}, {f_fa72_, "flash72"}, {f_fa128_, "flash128"}, {f_qx_, "quantx"}, {f_actq_, "act+quant"}, {f_anq_, "add+norm+q"}};
+    static const char* kn[5] = {"q4_0", "q8", "q4m", "q6", "q4k"};
+    static std::string lab[5][3];
+    for (int i = 0; i < 5; i++) {   // the int8 tensor-core matmuls by weight kind: big tiles, small tiles, grouped (MoE)
+        lab[i][0] = std::string("mmq ") + kn[i]; lab[i][1] = std::string("mmqs ") + kn[i]; lab[i][2] = std::string("mmqg ") + kn[i];
+        if (f_mmq_[i]) nm[f_mmq_[i]] = lab[i][0].c_str();
+        if (f_mmqs_[i]) nm[f_mmqs_[i]] = lab[i][1].c_str();
+        if (f_mmqg_[i]) nm[f_mmqg_[i]] = lab[i][2].c_str();
+        if (f_fkv_[i]) nm[f_fkv_[i]] = "flash kv";
+        if (f_fkq_[i]) nm[f_fkq_[i]] = "flash kv8";
+    }
     for (auto& kv : g_gxt) printf("    %-10s %8.1f ms  (%ld calls)\n", nm.count(kv.first) ? nm[kv.first] : "?", kv.second.first * 1000, kv.second.second);
     g_gxt.clear();
 }
