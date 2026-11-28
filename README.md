@@ -130,7 +130,7 @@ What's shared by everyone using the PC: the models, the model settings and the G
   <img src="docs/bench-light.svg" alt="Generation and prompt speed of Ithaca and llama.cpp on five models">
 </picture>
 
-Ithaca generates at 101–128% of llama.cpp's speed and reads prompts at 90–123% of it, on the same files and the same GPU. The mid-size models are at the card's memory bandwidth, so from there on speed comes from drafting (below).
+Ithaca reads prompts at 103–140% of llama.cpp's speed on four of these five models (Gemma 3: 89%) and generates at 94–128% of it, on the same files and the same GPU. The 8B and 14B models generate at the card's memory bandwidth, where both programs land within a few percent of each other from run to run, so from there on speed comes from drafting (below).
 
 ### Newer model families
 
@@ -139,7 +139,7 @@ Ithaca generates at 101–128% of llama.cpp's speed and reads prompts at 90–12
   <img src="docs/bench-new-light.svg" alt="Generation and prompt speed of Ithaca and llama.cpp on gpt-oss, DeepSeek-V2-Lite, Qwen1.5-MoE and Granite 4.0 H">
 </picture>
 
-On mixture-of-experts, latent-attention and Mamba-hybrid models Ithaca generates faster than llama.cpp (109–128%); prompts are at 73–98% of it.
+On mixture-of-experts, latent-attention and Mamba-hybrid models Ithaca is faster at both: prompts at 105–143% of llama.cpp's speed, generation at 111–129%.
 
 ### In real replies, with drafting
 
@@ -302,7 +302,7 @@ Options: `--port 8080`, `--host 0.0.0.0` to serve other devices on your network,
 
 RTX 3060 12 GB, 16 GB RAM, the same GGUF files, all layers on the GPU, 3 runs each, the two programs run back to back per model. llama.cpp is build 11146 with CUDA, run as `llama-bench -p 512 -n 128 -ngl 99 -r 3`; Ithaca as `Ithaca.exe --bench --model file.gguf`, which runs the same test (DeepSeek-V2-Lite with `--ctx 2048`, so its cache fits next to the weights as it does in llama-bench's short context). Raw numbers: [docs/bench-results.json](docs/bench-results.json). `ITHACA_BENCH_DEPTH=4096` measures generation after a longer chat, and `ITHACA_BENCH_VERIFY=1` what checking 2 to 8 drafted tokens costs.
 
-Prompts are read with int8 tensor cores (the same idea as llama.cpp's "mmq"), and the norm, residual add and int8 conversion around each matmul run as one fused step.
+Prompts are read with int8 tensor cores (the same idea as llama.cpp's "mmq"), and the norm, residual add and int8 conversion around each matmul run as one fused step. Q3_K, MXFP4 and IQ4_NL weights are read as they are stored, without an 8-bit copy, and the experts of a mixture-of-experts layer read their tokens through the routing table. `Ithaca.exe --quanttest file.gguf` checks every kernel of a file's quant types against the reference math, and `--scantest` the Mamba-2 scan.
 
 Generating one token is limited by how fast the weights stream from VRAM, so the rest of each step has to stay out of the way. Each layer runs as about 11 kernels inside one CUDA graph (26 before 0.9.2): the residual add, norm and int8 conversion are one kernel; q, k and v are one matmul launch; gate, up, the activation and the down projection's int8 input are another; bias, q/k norm, RoPE and the KV-cache write are one; so are the attention combine and the int8 conversion after it. The big matrices read at about 330 GB/s on a 360 GB/s card. `ITHACA_KPROF=1` prints the time of every kernel, and `ITHACA_NO_FUSE=1` turns the fused kernels off; the output is the same either way.
 
@@ -358,9 +358,9 @@ src/main.cpp       HTTP server and CLI;  src/ui.cpp  the web UI
 
 ## Roadmap
 
-- Close the rest of the prompt-speed gap on Gemma 3, mixture-of-experts and Mamba-hybrid models (native K-quant prompt kernels, a chunked Mamba-2 scan).
+- Close the rest of the prompt-speed gap on Gemma 3 (the int8 matmul's per-block scaling).
 - For mixture-of-experts models bigger than VRAM: attention on the GPU for every layer, only the experts in RAM.
-- Faster gpt-oss prompts; DeepSeek V3 routing.
+- DeepSeek V3 routing, and a latent KV cache for DeepSeek (8× smaller than the expanded one).
 - Drafting for mixture-of-experts models, and sliding-window layers that keep only their window in the cache (gpt-oss at 8K context sits right at the edge of 12 GB).
 - SD3, LoRAs, image-to-video; faster Flux and Wan 14B on 12 GB cards.
 - AMD and Intel GPUs (Vulkan).
