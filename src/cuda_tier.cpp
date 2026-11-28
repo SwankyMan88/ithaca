@@ -702,7 +702,7 @@ static void kprof_flush() {   // after a stream sync
     g_kevn = 0;
     if (++g_kflush % 64) return;
     static const char* nm[64] = {"add", "bias", "silu", "silu_split", "f16", "copy2d", "rmsnorm", "rope", "attn", "kvstore", "attn_comb", "gelu", "gather", "scatter", "kvstore_q8",
-        "oai", "xbias", "rowexp", "ssm_conv", "ssm_scan", "ssm_gnorm", "sconv", "dnet", "sigmul", "ssm_scan1", "mla", "gadd", "", "", "",
+        "oai", "xbias", "rowexp", "ssm_conv", "ssm_scan", "ssm_gnorm", "sconv", "dnet", "sigmul", "ssm_scan1", "mla", "gadd", "ssm_scan_r2", "ssm_scan_r4", "ssm_scan_r8",
         "quant", "mv_q4", "mv_q8", "mv_q4m", "mv_q6", "mv_q4k", "mv_tile", "mv_iq", "raw", "x_quant", "mv_experts", "topk", "wsum", "normq", "qkpost", "combq"};
     double tot = 0; long cnt = 0;
     for (int i = 0; i < 64; i++) { tot += g_kt[i]; cnt += g_kc[i]; }
@@ -795,7 +795,7 @@ bool CudaTier::init(std::string& info) {
     if (cuModuleGetFunction(&fn_[K_Q4_0], mod, "mv_q4") || cuModuleGetFunction(&fn_[K_Q8_0], mod, "mv_q8") || cuModuleGetFunction(&fn_[K_Q4M], mod, "mv_q4m") || cuModuleGetFunction(&fn_[K_Q6], mod, "mv_q6") || cuModuleGetFunction(&fn_[K_Q4K], mod, "mv_q4k")) {
         info = "kernel lookup failed"; return false;
     }
-    static const char* opn[N_OPS] = {"k_add", "k_bias", "k_silu", "k_silu_split", "k_f16", "k_copy2d", "k_rmsnorm", "k_rope", "k_attn", "k_kvstore", "k_attn_comb", "k_gelu", "k_gather", "k_scatter", "k_kvstore_q8", "k_oai", "k_xbias", "k_rowexp", "k_ssm_conv", "k_ssm_scan", "k_ssm_gnorm", "k_sconv", "k_dnet", "k_sigmul", "k_ssm_scan1", "k_mla", "k_gadd"};
+    static const char* opn[N_OPS] = {"k_add", "k_bias", "k_silu", "k_silu_split", "k_f16", "k_copy2d", "k_rmsnorm", "k_rope", "k_attn", "k_kvstore", "k_attn_comb", "k_gelu", "k_gather", "k_scatter", "k_kvstore_q8", "k_oai", "k_xbias", "k_rowexp", "k_ssm_conv", "k_ssm_scan", "k_ssm_gnorm", "k_sconv", "k_dnet", "k_sigmul", "k_ssm_scan1", "k_mla", "k_gadd", "k_ssm_scan_r2", "k_ssm_scan_r4", "k_ssm_scan_r8"};
     if (cuModuleGetFunction(&quant_, mod, "k_quant")) { info = "kernel lookup failed: k_quant"; return false; }
     for (int i = 0; i < N_OPS; i++)
         if (cuModuleGetFunction(&ops_[i], mod, opn[i])) { info = std::string("kernel lookup failed: ") + opn[i]; return false; }
@@ -831,7 +831,9 @@ uint64_t CudaTier::alloc(size_t bytes) {
 bool CudaTier::htod(uint64_t dst, const void* src, size_t bytes) {
     std::lock_guard<std::recursive_mutex> l(m_);
     cuCtxSetCurrent(ctx_);
-    return cuMemcpyHtoD(dst, src, bytes) == 0;
+    // From pageable memory cuMemcpyHtoD can return before its DMA lands, and the compute stream is non-blocking
+    // (not ordered after the legacy stream): wait for the copy so kernels launched next see the data.
+    return cuMemcpyHtoD(dst, src, bytes) == 0 && cuStreamSynchronize(nullptr) == 0;
 }
 
 bool CudaTier::dtoh(void* dst, uint64_t src, size_t bytes) {

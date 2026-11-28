@@ -326,6 +326,87 @@ std::string gen_ssm_scan() {
     return s;
 }
 
+// ---- k_ssm_scan_r<R>: the Mamba-2 prompt scan with every row's state in registers, 32 entries per thread and R threads
+// per row (state size 32 R). Per token: S = exp(dt A) S + dt x B, y = sum(S C) + D x, the sum over the row's R threads
+// by shuffles. B and C of 16 tokens at a time are staged in shared memory (padded against bank conflicts), dt and
+// exp(dt A) per (token, head) too. A block (NT threads) holds NT / R rows of one group and at most 8 heads.
+// Same parameters as k_ssm_scan; the state is [row][ds] like k_ssm_scan's.
+std::string gen_ssm_scan_r(int R, int NT) {
+    const int TC = 16, RB = NT / R, DS = 32 * R, STR = DS + R * 4;   // padded floats per staged token row
+    std::string s;
+    char b[1024];
+    auto L = [&](const char* fmt, auto... a) { snprintf(b, sizeof b, fmt, a...); s += b; s += "\n"; };
+    L(".visible .entry k_ssm_scan_r%d(.param .u64 pX, .param .u64 pZX, .param .u64 pDtb, .param .u64 pA, .param .u64 pD, .param .u64 pS, .param .u64 pY,"
+      " .param .u32 pN, .param .u32 pC, .param .u32 pLd, .param .u32 pDto, .param .u32 pDi, .param .u32 pDs, .param .u32 pHdim, .param .u32 pHpg, .param .u32 pBo, .param .u32 pCo)\n{", R);
+    L(" .reg .pred %%p<8>; .reg .b32 %%r<64>; .reg .f32 %%f<32>; .reg .b64 %%rd<32>; .reg .f32 %%st<32>; .reg .f32 %%xv<%d>; .reg .f32 %%bb<4>; .reg .f32 %%cc<4>;", TC);
+    L(" .shared .align 16 .f32 sB[%d]; .shared .align 16 .f32 sC[%d]; .shared .align 4 .f32 sdt[%d]; .shared .align 4 .f32 sda[%d];", TC * STR, TC * STR, TC * 8, TC * 8);
+    s += " ld.param.u64 %rd1,[pX]; ld.param.u64 %rd2,[pZX]; ld.param.u64 %rd3,[pDtb]; ld.param.u64 %rd4,[pA]; ld.param.u64 %rd5,[pD]; ld.param.u64 %rd6,[pS]; ld.param.u64 %rd7,[pY];\n"
+         " ld.param.u32 %r1,[pN]; ld.param.u32 %r2,[pC]; ld.param.u32 %r3,[pLd]; ld.param.u32 %r4,[pDto]; ld.param.u32 %r5,[pDi]; ld.param.u32 %r7,[pHdim]; ld.param.u32 %r8,[pHpg];\n"
+         " ld.param.u32 %r30,[pBo]; ld.param.u32 %r31,[pCo];\n"
+         " mov.u32 %r9,%tid.x;\n";
+    L(" and.b32 %%r10,%%r9,%d; shr.u32 %%r11,%%r9,%d;", R - 1, R == 1 ? 0 : R == 2 ? 1 : R == 4 ? 2 : 3);               // part, row in block
+    L(" mov.u32 %%r13,%%ctaid.x; mul.lo.u32 %%r12,%%r13,%d; add.u32 %%r14,%%r12,%%r11;", RB);                // r12 first row of the block, r14 row
+    s += " div.u32 %r15,%r14,%r7; div.u32 %r16,%r12,%r7; sub.u32 %r17,%r15,%r16;\n"                           // head, first head of the block, head in block
+         " div.u32 %r18,%r16,%r8;\n";                                                                          // group of the block
+    L(" mul.lo.u32 %%r19,%%r18,%d; add.u32 %%r32,%%r30,%%r19; add.u32 %%r33,%%r31,%%r19;", DS);             // B, C columns of the group
+    L(" shl.b32 %%r20,%%r10,5;");                                                                              // first state entry of this thread
+    // the state: row * DS + part * 32 + i
+    L(" mad.lo.u32 %%r21,%%r14,%d,%%r20; mul.wide.u32 %%rd8,%%r21,4; add.u64 %%rd8,%%rd6,%%rd8;", DS);
+    for (int i = 0; i < 32; i += 4) L(" ld.global.v4.f32 {%%st%d,%%st%d,%%st%d,%%st%d},[%%rd8+%d];", i, i + 1, i + 2, i + 3, i * 4);
+    // this row's head constants: D (A, dtb only for the dt threads)
+    s += " mul.wide.u32 %rd9,%r15,4; add.u64 %rd10,%rd5,%rd9; ld.global.f32 %f20,[%rd10];\n";
+    // dt thread: tid < TC * heads per block -> token tid / 8, head in block tid % 8
+    L(" shr.u32 %%r22,%%r9,3; and.b32 %%r23,%%r9,7; add.u32 %%r24,%%r16,%%r23; sub.u32 %%r25,%%r16,0;");
+    L(" add.u32 %%r26,%%r12,%d; sub.u32 %%r26,%%r26,1; div.u32 %%r26,%%r26,%%r7; sub.u32 %%r26,%%r26,%%r16; add.u32 %%r26,%%r26,1;", RB);   // heads in this block
+    L(" setp.lt.u32 %%p3,%%r23,%%r26; setp.lt.u32 %%p4,%%r22,%d; and.pred %%p3,%%p3,%%p4;", TC);
+    s += " mov.f32 %f21,0f00000000; mov.f32 %f22,0f00000000; mul.wide.u32 %rd11,%r24,4;\n"
+         " @%p3 add.u64 %rd12,%rd3,%rd11; @%p3 ld.global.f32 %f21,[%rd12]; @%p3 add.u64 %rd12,%rd4,%rd11; @%p3 ld.global.f32 %f22,[%rd12]; mul.f32 %f22,%f22,0f3FB8AA3B;\n"   // dtb, A log2(e)
+         " mov.u32 %r40,sdt; mov.u32 %r41,sda; mov.u32 %r42,sB; mov.u32 %r43,sC;\n"
+         " shl.b32 %r44,%r9,2; add.u32 %r45,%r40,%r44; add.u32 %r46,%r41,%r44;\n";                              // this dt thread's slots: tid (= token*8 + head)
+    L(" shl.b32 %%r47,%%r17,2; add.u32 %%r48,%%r40,%%r47; add.u32 %%r49,%%r41,%%r47;");                      // the row's head column in sdt / sda
+    L(" mul.lo.u32 %%r50,%%r10,%d; add.u32 %%r50,%%r50,%%r20; shl.b32 %%r50,%%r50,2; add.u32 %%r51,%%r42,%%r50; add.u32 %%r52,%%r43,%%r50;", 4);   // B / C reads: (32 part + 4 part) floats in
+    s += " mov.u32 %r60,0;\n"
+         "LC:\n setp.ge.u32 %p1,%r60,%r1; @%p1 bra ET;\n";
+    // stage B and C: TC * DS values each
+    for (int k = 0; k < TC * DS / NT; k++) {
+        L(" add.u32 %%r27,%%r9,%d; div.u32 %%r28,%%r27,%d; rem.u32 %%r29,%%r27,%d; add.u32 %%r34,%%r60,%%r28; setp.lt.u32 %%p5,%%r34,%%r1;", k * NT, DS, DS);
+        L(" mov.f32 %%f1,0f00000000; mov.f32 %%f2,0f00000000; mad.lo.u32 %%r35,%%r34,%%r2,%%r32; add.u32 %%r35,%%r35,%%r29; mul.wide.u32 %%rd13,%%r35,4; add.u64 %%rd13,%%rd1,%%rd13; @%%p5 ld.global.f32 %%f1,[%%rd13];");
+        L(" mad.lo.u32 %%r35,%%r34,%%r2,%%r33; add.u32 %%r35,%%r35,%%r29; mul.wide.u32 %%rd13,%%r35,4; add.u64 %%rd13,%%rd1,%%rd13; @%%p5 ld.global.f32 %%f2,[%%rd13];");
+        L(" shr.u32 %%r36,%%r29,5; shl.b32 %%r36,%%r36,2; add.u32 %%r36,%%r36,%%r29; mad.lo.u32 %%r36,%%r28,%d,%%r36; shl.b32 %%r36,%%r36,2;", STR);
+        s += " add.u32 %r37,%r42,%r36; st.shared.f32 [%r37],%f1; add.u32 %r37,%r43,%r36; st.shared.f32 [%r37],%f2;\n";
+    }
+    // dt and exp(dt A) of (token, head)
+    s += " @!%p3 bra NDT; add.u32 %r34,%r60,%r22; setp.lt.u32 %p5,%r34,%r1; mov.f32 %f3,0f00000000; mov.f32 %f4,0f3F800000; @!%p5 bra SDT;\n"
+         " mad.lo.u32 %r35,%r34,%r3,%r4; add.u32 %r35,%r35,%r24; mul.wide.u32 %rd14,%r35,4; add.u64 %rd14,%rd2,%rd14; ld.global.f32 %f3,[%rd14]; add.f32 %f3,%f3,%f21;\n"
+         " mul.f32 %f5,%f3,0f3FB8AA3B; ex2.approx.f32 %f5,%f5; add.f32 %f5,%f5,0f3F800000; lg2.approx.f32 %f5,%f5; mul.f32 %f5,%f5,0f3F317218; setp.gt.f32 %p6,%f3,0f41A00000; selp.f32 %f3,%f3,%f5,%p6;\n"   // softplus
+         " mul.f32 %f4,%f3,%f22; ex2.approx.f32 %f4,%f4;\n"
+         "SDT:\n st.shared.f32 [%r45],%f3; st.shared.f32 [%r46],%f4;\n"
+         "NDT:\n";
+    // x of this row for the chunk
+    for (int j = 0; j < TC; j++)
+        L(" add.u32 %%r34,%%r60,%d; setp.lt.u32 %%p5,%%r34,%%r1; mov.f32 %%xv%d,0f00000000; mad.lo.u32 %%r35,%%r34,%%r2,%%r14; mul.wide.u32 %%rd15,%%r35,4; add.u64 %%rd15,%%rd1,%%rd15; @%%p5 ld.global.f32 %%xv%d,[%%rd15];", j, j, j);
+    s += " bar.sync 0;\n";
+    for (int j = 0; j < TC; j++) {
+        L(" add.u32 %%r34,%%r60,%d; setp.ge.u32 %%p5,%%r34,%%r1; @%%p5 bra TE;", j);   // past the prompt (uniform)
+        L(" ld.shared.f32 %%f6,[%%r48+%d]; ld.shared.f32 %%f7,[%%r49+%d]; mul.f32 %%f8,%%f6,%%xv%d;", j * 32, j * 32, j);   // dt, exp(dt A), dt x
+        s += " mov.f32 %f9,0f00000000; mov.f32 %f10,0f00000000;\n";
+        for (int i = 0; i < 32; i += 4) {
+            const int off = (j * STR + i) * 4;
+            L(" ld.shared.v4.f32 {%%bb0,%%bb1,%%bb2,%%bb3},[%%r51+%d]; ld.shared.v4.f32 {%%cc0,%%cc1,%%cc2,%%cc3},[%%r52+%d];", off, off);
+            for (int q = 0; q < 4; q++)
+                L(" mul.f32 %%f11,%%f8,%%bb%d; fma.rn.f32 %%st%d,%%st%d,%%f7,%%f11; fma.rn.f32 %%f%d,%%st%d,%%cc%d,%%f%d;", q, i + q, i + q, 9 + (q & 1), i + q, q, 9 + (q & 1));
+        }
+        s += " add.f32 %f9,%f9,%f10;\n";
+        for (int o = R / 2; o >= 1; o /= 2) L(" shfl.sync.bfly.b32 %%f12,%%f9,%d,31,0xffffffff; add.f32 %%f9,%%f9,%%f12;", o);
+        L(" setp.eq.u32 %%p6,%%r10,0; @%%p6 fma.rn.f32 %%f9,%%f20,%%xv%d,%%f9; @%%p6 mad.lo.u32 %%r35,%%r34,%%r5,%%r14; @%%p6 mul.wide.u32 %%rd16,%%r35,4; @%%p6 add.u64 %%rd16,%%rd7,%%rd16; @%%p6 st.global.f32 [%%rd16],%%f9;", j);
+    }
+    s += "TE:\n bar.sync 0;\n";
+    L(" add.u32 %%r60,%%r60,%d; bra LC;\nET:", TC);
+    for (int i = 0; i < 32; i += 4) L(" st.global.v4.f32 [%%rd8+%d],{%%st%d,%%st%d,%%st%d,%%st%d};", i * 4, i, i + 1, i + 2, i + 3);
+    s += " ret;\n}\n";
+    return s;
+}
+
 std::string gpu_ops_ptx() {
     std::string s;
     // y[i] += s * x[i]
@@ -1046,6 +1127,7 @@ std::string gpu_ops_ptx() {
          " st.global.f32 [%rd9],%f6; st.global.f32 [%rd11],%f7; st.global.f32 [%rd12],%f8;\n"
          "DONE:\n ret;\n}\n";
     s += gen_ssm_scan();
+    for (int r : {2, 4, 8}) s += gen_ssm_scan_r(r, 128);
     // k_ssm_scan1 (decode, one token): block = 256 / pDs state rows (row = head * hdim + p) x pDs state entries, one entry per thread, in a
     // register for all N tokens: S = exp(dt A) S + dt x B; y = sum(S C) + D x. dt = softplus(raw + bias).
     // X: conv output [N][pC] (x at 0, B at pBo + group * pDs, C at pCo + group * pDs); dt raw at ZX[t * pLd + pDto + h].

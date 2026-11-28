@@ -1411,7 +1411,14 @@ void Model::mamba_gpu(Layer& L, int n, bool same_x) {
     float eps = hp.eps;
     mmq(L.ssm_in.dptr.load(), L.ssm_in.gqoff, L.ssm_in.gkind, dXN_, n, L.ssm_in.cols, L.ssm_in.rows, dZX_, same_x);
     cu.launch(CudaTier::SSM_CONV, (xbc + 255) / 256, 1, 256, {&dZX_, &L.d_convw, &L.d_convb, &L.d_convst, &dXC_, &un, &xbc, &tot, &di});
-    cu.launch(n == 1 ? CudaTier::SSM_SCAN1 : CudaTier::SSM_SCAN, di / (256 / ds), 1, 256, {&dXC_, &dZX_, &L.d_dtb, &L.d_ssma, &L.d_ssmd, &L.d_ssmst, &dSY_, &un, &xbc, &tot, &dto, &di, &ds, &hdim, &hpg, &bo, &co});
+    // prompts: the register scan when a block's rows fit one group and at most 8 heads
+    static const bool old_scan = getenv("ITHACA_OLD_SCAN") != nullptr;
+    const unsigned nt = 128, rb = nt / std::max(1u, ds / 32);   // 128 threads: as fast as 256 and twice the blocks
+    if (n > 1 && !old_scan && (ds == 64 || ds == 128 || ds == 256) && di % rb == 0 && (hpg * hdim) % rb == 0 && rb <= 8 * hdim) {
+        const int op = ds == 64 ? CudaTier::SSM_SCANR2 : ds == 128 ? CudaTier::SSM_SCANR4 : CudaTier::SSM_SCANR8;
+        cu.launch((CudaTier::Op)op, di / rb, 1, nt, {&dXC_, &dZX_, &L.d_dtb, &L.d_ssma, &L.d_ssmd, &L.d_ssmst, &dSY_, &un, &xbc, &tot, &dto, &di, &ds, &hdim, &hpg, &bo, &co});
+    } else
+        cu.launch(n == 1 ? CudaTier::SSM_SCAN1 : CudaTier::SSM_SCAN, di / (256 / ds), 1, 256, {&dXC_, &dZX_, &L.d_dtb, &L.d_ssma, &L.d_ssmd, &L.d_ssmst, &dSY_, &un, &xbc, &tot, &dto, &di, &ds, &hdim, &hpg, &bo, &co});
     cu.launch(CudaTier::SSM_GNORM, ng, un, 256, {&dSY_, &dZX_, &L.d_ssmnorm, &di, &tot, &gs, &eps});
     mmq(L.ssm_out.dptr.load(), L.ssm_out.gqoff, L.ssm_out.gkind, dSY_, n, L.ssm_out.cols, L.ssm_out.rows, dT_);
 }
@@ -2197,4 +2204,59 @@ int quant_selftest(const std::wstring& path) {
     }
     CloseHandle(fh);
     return 0;
+}
+
+int gpu_scan_selftest() {   // --scantest: the register Mamba-2 prompt scan against k_ssm_scan on random data, every state size
+    CudaTier cu; std::string info;
+    if (!cu.init(info)) { printf("no GPU: %s\n", info.c_str()); return 1; }
+    struct Cfg { unsigned ds, di, nh, ng, n; };
+    const Cfg cfgs[] = {{64, 2048, 32, 1, 37}, {64, 1024, 64, 2, 512}, {128, 3072, 48, 1, 512}, {128, 2048, 64, 2, 23}, {128, 8192, 128, 8, 300}, {256, 4096, 64, 8, 129}, {256, 2048, 16, 1, 512}};
+    int bad = 0; uint32_t sd = 1;
+    auto rnd = [&](float lo, float hi) { sd = sd * 1664525 + 1013904223; return lo + (hi - lo) * ((sd >> 8) & 0xFFFFFF) / 16777216.f; };
+    for (const Cfg& g : cfgs) {
+        unsigned un = g.n, di = g.di, ds = g.ds, ng = g.ng, nh = g.nh, hdim = di / nh, hpg = nh / ng;
+        unsigned xbc = di + 2 * ng * ds, tot = di + xbc + nh, dto = di + xbc, bo = di, co = di + ng * ds;
+        std::vector<float> X((size_t)un * xbc), ZX((size_t)un * tot), dtb(nh), A(nh), D(nh), S((size_t)di * ds);
+        for (auto& v : X) v = rnd(-1, 1);
+        for (auto& v : ZX) v = rnd(-3, 1);
+        for (unsigned h = 0; h < nh; h++) { dtb[h] = rnd(-1, 0.5f); A[h] = -std::exp(rnd(-1, 2)); D[h] = rnd(-1, 1); }
+        for (auto& v : S) v = rnd(-0.5f, 0.5f);
+        uint64_t dX = cu.alloc(X.size() * 4), dZ = cu.alloc(ZX.size() * 4), db = cu.alloc(nh * 4), dA = cu.alloc(nh * 4), dD = cu.alloc(nh * 4), dS = cu.alloc(S.size() * 4), dY = cu.alloc((size_t)un * di * 4);
+        cu.htod(dX, X.data(), X.size() * 4); cu.htod(dZ, ZX.data(), ZX.size() * 4); cu.htod(db, dtb.data(), nh * 4); cu.htod(dA, A.data(), nh * 4); cu.htod(dD, D.data(), nh * 4);
+        std::vector<float> so(S.size()), sn(S.size()), yo((size_t)un * di), yn((size_t)un * di);
+        cu.htod(dS, S.data(), S.size() * 4);
+        cu.launch(CudaTier::SSM_SCAN, di / (256 / ds), 1, 256, {&dX, &dZ, &db, &dA, &dD, &dS, &dY, &un, &xbc, &tot, &dto, &di, &ds, &hdim, &hpg, &bo, &co});
+        cu.dtoh(so.data(), dS, S.size() * 4); cu.dtoh(yo.data(), dY, yo.size() * 4);
+        cu.htod(dS, S.data(), S.size() * 4);
+        const unsigned rb = 128 / (ds / 32);
+        const int op = ds == 64 ? CudaTier::SSM_SCANR2 : ds == 128 ? CudaTier::SSM_SCANR4 : CudaTier::SSM_SCANR8;
+        cu.launch((CudaTier::Op)op, di / rb, 1, 128, {&dX, &dZ, &db, &dA, &dD, &dS, &dY, &un, &xbc, &tot, &dto, &di, &ds, &hdim, &hpg, &bo, &co});
+        cu.dtoh(sn.data(), dS, S.size() * 4); cu.dtoh(yn.data(), dY, yn.size() * 4);
+        {   // CPU reference in double
+            std::vector<double> St(S.begin(), S.end()); double eo = 0, en = 0, mx = 0;
+            for (unsigned t = 0; t < un; t++)
+                for (unsigned r = 0; r < di; r++) {
+                    const unsigned h = r / hdim, gg = h / hpg;
+                    double dt = ZX[(size_t)t * tot + dto + h] + dtb[h]; dt = dt > 20 ? dt : std::log1p(std::exp(dt));
+                    const double da = std::exp(dt * A[h]), x = X[(size_t)t * xbc + r]; double y = 0;
+                    for (unsigned k = 0; k < ds; k++) {
+                        double& st = St[(size_t)r * ds + k];
+                        st = st * da + dt * x * X[(size_t)t * xbc + bo + gg * ds + k];
+                        y += st * X[(size_t)t * xbc + co + gg * ds + k];
+                    }
+                    y += D[h] * x;
+                    const size_t i = (size_t)t * di + r;
+                    eo = std::max(eo, std::fabs(yo[i] - y)); en = std::max(en, std::fabs(yn[i] - y)); mx = std::max(mx, std::fabs(y));
+                }
+            printf("     reference: old kernel off by %.3g, new by %.3g (max %.3g)\n", eo, en, mx);
+        }
+        double ms = 0, as = 0, my = 0, ay = 0;
+        for (size_t i = 0; i < so.size(); i++) { ms = std::max(ms, (double)std::fabs(so[i] - sn[i])); as = std::max(as, (double)std::fabs(so[i])); }
+        for (size_t i = 0; i < yo.size(); i++) { my = std::max(my, (double)std::fabs(yo[i] - yn[i])); ay = std::max(ay, (double)std::fabs(yo[i])); }
+        const bool ok = ms <= 1e-5 * as + 1e-12 && my <= 1e-5 * ay + 1e-12 && ay > 0;
+        printf("%s ds %u di %u heads %u groups %u tokens %u: y %.3g of %.3g, state %.3g of %.3g\n", ok ? "ok  " : "BAD ", ds, di, nh, ng, un, my, ay, ms, as);
+        bad += !ok;
+        for (uint64_t p : {dX, dZ, db, dA, dD, dS, dY}) cu.free(p);
+    }
+    return bad ? 1 : 0;
 }
