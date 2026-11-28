@@ -50,6 +50,9 @@ static CUresult(CUAPI* cuMemGetAddressRange)(CUdeviceptr*, size_t*, CUdeviceptr)
 static CUresult(CUAPI* cuEventCreate)(void**, unsigned);
 static CUresult(CUAPI* cuEventRecord)(void*, void*);
 static CUresult(CUAPI* cuEventSynchronize)(void*);
+static CUresult(CUAPI* cuStreamWaitEvent)(void*, void*, unsigned);
+static CUresult(CUAPI* cuMemHostRegister)(void*, size_t, unsigned);
+static CUresult(CUAPI* cuMemHostUnregister)(void*);
 static CUresult(CUAPI* cuLaunchKernel)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned,
                                        unsigned, void*, void**, void**);
 
@@ -730,7 +733,7 @@ bool CudaTier::init(std::string& info) {
              load_sym(h, cuMemcpyDtoHAsync, "cuMemcpyDtoHAsync_v2") && load_sym(h, cuStreamCreate, "cuStreamCreate") && load_sym(h, cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2") && load_sym(h, cuMemsetD8Async, "cuMemsetD8Async") &&
              load_sym(h, cuStreamSynchronize, "cuStreamSynchronize") && load_sym(h, cuMemHostAlloc, "cuMemHostAlloc") &&
              load_sym(h, cuEventCreate, "cuEventCreate") && load_sym(h, cuEventRecord, "cuEventRecord") && load_sym(h, cuEventSynchronize, "cuEventSynchronize");
-    load_sym(h, cuMemFreeHost, "cuMemFreeHost"); load_sym(h, cuEventElapsedTime, "cuEventElapsedTime"); load_sym(h, cuMemGetAddressRange, "cuMemGetAddressRange_v2");   // parking only
+    load_sym(h, cuMemFreeHost, "cuMemFreeHost"); load_sym(h, cuEventElapsedTime, "cuEventElapsedTime"); load_sym(h, cuStreamWaitEvent, "cuStreamWaitEvent"); load_sym(h, cuMemHostRegister, "cuMemHostRegister_v2"); load_sym(h, cuMemHostUnregister, "cuMemHostUnregister"); load_sym(h, cuMemGetAddressRange, "cuMemGetAddressRange_v2");   // parking only
     has_graphs_ = load_sym(h, cuStreamBeginCapture, "cuStreamBeginCapture_v2") && load_sym(h, cuStreamEndCapture, "cuStreamEndCapture") &&
                   load_sym(h, cuGraphInstantiateWithFlags, "cuGraphInstantiateWithFlags") && load_sym(h, cuGraphLaunch, "cuGraphLaunch") &&
                   load_sym(h, cuGraphExecDestroy, "cuGraphExecDestroy") && load_sym(h, cuGraphDestroy, "cuGraphDestroy");
@@ -838,6 +841,12 @@ bool CudaTier::dtoh(void* dst, uint64_t src, size_t bytes) {
     bool ok = cuStreamSynchronize(st_) == 0;
     kprof_flush();
     return ok;
+}
+
+bool CudaTier::dtoh_async(void* dst, uint64_t src, size_t bytes) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    cuCtxSetCurrent(ctx_);
+    return cuMemcpyDtoHAsync(dst, src, bytes, st_) == 0;
 }
 
 bool CudaTier::htod_async(uint64_t dst, const void* src, size_t bytes) {
@@ -1274,6 +1283,114 @@ uint64_t CudaTier::load_weight(void* file, uint64_t off, size_t nbytes, int gtyp
     }
     if (!ok) { free(dst); return 0; }
     return dst;
+}
+
+// Prompts through a layer kept in RAM: its raw GGUF blocks are copied out of the mapping into pinned buffers (a few
+// chunks at once, on worker threads), uploaded and converted on the upload stream, straight into dst. Returns once
+// every chunk is queued; stage_event() orders the compute stream after them.
+bool CudaTier::stage_weight(const uint8_t* src, size_t nbytes, int gtype, int rows, int cols, uint64_t dst, int& kind, uint64_t& qoff, bool direct) {
+    const size_t kChunk = 8u << 20;
+    const bool iq = iq_index(gtype) >= 0;
+    const int mode = iq ? -1 : cv_mode(gtype);
+    static const int usrc[11] = {18, 34, 144, 210, 176, 64, 64, 128, 20, 22, 24}, ublk[11] = {1, 1, 8, 8, 8, 1, 1, 1, 1, 1, 1};
+    size_t per, units, nblk = 0;
+    uint64_t S = 0, Q = 0, M = 0;
+    if (iq) {
+        if (!ok_ || cols % 256 && gtype != GT_IQ4_NL && gtype != GT_MXFP4 || nbytes != gtype_row_bytes(gtype, cols) * rows) return false;
+        kind = K_IQ + iq_index(gtype); qoff = 0;
+        per = kChunk; units = nbytes;   // bytes, copied as they are
+    } else {
+        if (!ok_ || mode < 0 || !cv_[mode] || cols % 32) return false;
+        nblk = (size_t)rows * (cols / 32); units = nblk / ublk[mode];
+        if (units * usrc[mode] != nbytes) return false;
+        const bool q4m = mode == 2 || mode == 8;
+        kind = mode == 0 ? K_Q4_0 : mode == 2 ? K_Q4K : q4m ? K_Q4M : mode == 3 ? K_Q6 : K_Q8_0;
+        qoff = (scale_bytes(kind, nblk) + 255) / 256 * 256;
+        S = dst; Q = dst + qoff; M = dst + nblk * 2;
+        per = kChunk / usrc[mode];
+    }
+    {
+        std::lock_guard<std::recursive_mutex> l(m_);
+        cuCtxSetCurrent(ctx_);
+        for (int i = 0; i < kSlots; i++) {
+            if (!pin_[i] && cuMemHostAlloc(&pin_[i], kChunk, 0)) pin_[i] = nullptr;
+            if (!ev_[i]) cuEventCreate(&ev_[i], 2);
+            if (!raw_[i] && cuMemAlloc(&raw_[i], kChunk)) raw_[i] = 0;
+            if (!pin_[i] || !raw_[i]) return false;
+        }
+        if (!up_) return false;
+    }
+    const size_t usz = iq ? 1 : usrc[mode], nchunks = (units + per - 1) / per;
+    if (direct) {   // the source is registered with the driver: the GPU copies straight out of it, no CPU copy
+        std::lock_guard<std::recursive_mutex> l(m_);
+        cuCtxSetCurrent(ctx_);
+        if (iq) return cuMemcpyHtoDAsync(dst, src, nbytes, up_) == 0;
+        for (size_t ch = 0; ch < nchunks; ch++) {   // raw_ slots are reused in order on the same stream
+            const int i = (int)(ch % kSlots);
+            const size_t u0 = ch * per, nu = std::min(per, units - u0), bytes = nu * usz;
+            unsigned N = (unsigned)(nu * ublk[mode]), B0 = (unsigned)(u0 * ublk[mode]);
+            void* a[6] = {&raw_[i], &S, &Q, &M, &N, &B0};
+            if (cuMemcpyHtoDAsync(raw_[i], src + u0 * usz, bytes, up_) || cuLaunchKernel(cv_[mode], (N + 7) / 8, 1, 1, 256, 1, 1, 0, up_, a, nullptr)) return false;
+        }
+        return true;
+    }
+    auto copy_chunk = [this, src, per, units, usz](size_t ch, int slot) {
+        const size_t u0 = ch * per, bytes = std::min(per, units - u0) * usz;
+        memcpy(pin_[slot], src + u0 * usz, bytes);
+    };
+    std::future<void> cp[kSlots];
+    for (size_t ch = 0; ch < nchunks && ch < (size_t)kSlots; ch++) {
+        { std::lock_guard<std::recursive_mutex> l(m_); cuCtxSetCurrent(ctx_); cuEventSynchronize(ev_[ch]); }
+        cp[ch] = std::async(std::launch::async, copy_chunk, ch, (int)ch);
+    }
+    bool ok = true;
+    for (size_t ch = 0; ch < nchunks; ch++) {
+        const int i = (int)(ch % kSlots);
+        cp[i].get();
+        const size_t u0 = ch * per, nu = std::min(per, units - u0), bytes = nu * usz;
+        if (ok) {
+            std::lock_guard<std::recursive_mutex> l(m_);
+            cuCtxSetCurrent(ctx_);
+            if (iq) ok = cuMemcpyHtoDAsync(dst + u0, pin_[i], bytes, up_) == 0 && cuEventRecord(ev_[i], up_) == 0;
+            else {
+                unsigned N = (unsigned)(nu * ublk[mode]), B0 = (unsigned)(u0 * ublk[mode]);
+                void* a[6] = {&raw_[i], &S, &Q, &M, &N, &B0};
+                ok = cuMemcpyHtoDAsync(raw_[i], pin_[i], bytes, up_) == 0 && cuEventRecord(ev_[i], up_) == 0 &&
+                     cuLaunchKernel(cv_[mode], (N + 7) / 8, 1, 1, 256, 1, 1, 0, up_, a, nullptr) == 0;
+            }
+        }
+        const size_t nx = ch + kSlots;
+        if (nx < nchunks) {   // the pinned buffer is free again once its copy to the GPU is done
+            { std::lock_guard<std::recursive_mutex> l(m_); cuCtxSetCurrent(ctx_); cuEventSynchronize(ev_[i]); }
+            cp[i] = std::async(std::launch::async, copy_chunk, nx, i);
+        }
+    }
+    for (auto& f : cp) if (f.valid()) f.wait();
+    return ok;
+}
+
+bool CudaTier::host_register(void* p, size_t bytes) {   // read-only: the model file's mapping
+    if (!ok_ || !cuMemHostRegister || getenv("ITHACA_NO_HOSTREG")) return false;
+    std::lock_guard<std::recursive_mutex> l(m_);
+    cuCtxSetCurrent(ctx_);
+    return cuMemHostRegister(p, bytes, 0x08 /*READ_ONLY*/) == 0;
+}
+void CudaTier::host_unregister(void* p) {
+    if (!ok_ || !cuMemHostUnregister) return;
+    std::lock_guard<std::recursive_mutex> l(m_);
+    cuCtxSetCurrent(ctx_);
+    cuMemHostUnregister(p);
+}
+
+// Staging slots k < 4: the upload stream marks a slot's weights ready, the compute stream marks it read.
+bool CudaTier::stage_event(int k, bool up, bool record) {
+    std::lock_guard<std::recursive_mutex> l(m_);
+    cuCtxSetCurrent(ctx_);
+    if (!cuStreamWaitEvent || !up_ || k < 0 || k >= 4) return false;
+    void*& e = up ? evU_[k] : evC_[k];
+    if (!e && cuEventCreate(&e, 2)) { e = nullptr; return false; }
+    if (record) return cuEventRecord(e, up ? up_ : st_) == 0;
+    return cuStreamWaitEvent(up ? st_ : up_, e, 0) == 0;   // the other stream waits for it
 }
 
 void CudaTier::free(uint64_t p) {

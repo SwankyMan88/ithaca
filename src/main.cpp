@@ -1109,6 +1109,7 @@ int main() {
         else if (k == "--api-key") g_api_key = nx();
         else if (k == "--wait") wait = true;
         else if (k == "--gpubench") { wait = true; gpubench = true; }
+        else if (k == "--cputest") { extern int cpu_quant_selftest(const std::wstring&); return cpu_quant_selftest(utf8_to_w(nx())); }
         else if (k == "--quanttest") { extern int quant_selftest(const std::wstring&); return quant_selftest(utf8_to_w(nx())); }
         else if (k == "--vktest") { extern int vk_selftest(); return vk_selftest(); }
         else if (k == "--fatest") { extern int fa_selftest(); return fa_selftest(); }

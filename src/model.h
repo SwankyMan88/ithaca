@@ -53,6 +53,8 @@ struct Layer {
     uint64_t d_convw = 0, d_convb = 0, d_ssma = 0, d_ssmd = 0, d_dtb = 0, d_ssmnorm = 0, d_convst = 0, d_ssmst = 0;   // Mamba-2 (state: in VRAM while the layer is)
     int kv_dev = 0;  // device KV cache valid for positions [0, kv_dev)
     int kv_cap = 0;  // positions the device KV buffers can hold (grows with the conversation)
+    bool dsmall = false;   // norms, biases and the like are in VRAM (also for a layer kept in RAM that prompts stream through)
+    bool pinned = false;   // kept in RAM in page-locked memory of its own (lo..hi point there)
     size_t bytes() const { return hi > lo ? (size_t)(hi - lo) : 0; }
 };
 
@@ -118,6 +120,7 @@ public:
     static CudaTier& cuda();
 private:
     void matmul(Lin& w, const float* X, int n, float* Y);
+    void matmul_many(int cnt, Lin* const* w, float* const* Y, const float* X, int n);   // same input, one CPU job
     void rmsnorm(const float* x, const float* w, float* y, int n, int dim);
     void rope(float* x, int nheads, int pos, bool swa = false);
     void matmul_raw(int type, const uint8_t* base, int rows, int cols, const float* X, int n, float* Y);
@@ -132,6 +135,27 @@ private:
     void dnet_cpu(Layer& L, int n);   // Qwen3.5 Gated DeltaNet: xn_ -> tmp_
     void dnet_gpu(Layer& L, int n, bool same_x);   // LFM2 short convolution: xn_ -> tmp_
     void post_logits(float* v, size_t n) const;   // logit scale and final soft-cap
+    // Prompts through layers kept in RAM: the layer's weights stream into one VRAM slot and it runs on the GPU like the
+    // resident ones, with its K/V in a temporary fp16 cache (history up, the new rows back to the host cache).
+    static const int kStreamSlots = 3;
+    uint64_t sw_[kStreamSlots] = {}; size_t sw_cap_ = 0; int sw_n_ = 0;   // slots for one layer's weights each
+    std::vector<int> sq_; int sj_ = 0;                  // this chunk's streamed layers in order, the next one
+    std::vector<char> sq_ok_;                           // staged fine (else that layer runs on the CPU)
+    uint64_t skc_ = 0, svc_ = 0; size_t skv_cap_ = 0;   // its K/V while it runs, in positions
+    uint16_t* skv_host_ = nullptr; size_t skv_host_cap_ = 0;   // page-locked: the new K/V rows of each streamed layer, until the chunk ends
+    struct StreamRows { int li; size_t off; };
+    std::vector<StreamRows> stream_rows_;
+    bool kv16_ = false;                                 // gpu_layer: this layer's cache is the fp16 stream cache
+    std::vector<void*> pins_;   // page-locked copies of the layers kept in RAM
+    bool streamable(Layer& L);
+    size_t stream_bytes(Layer& L);
+    void upload_small(Layer& L);
+    bool stream_plan(int n, const std::vector<char>& on_gpu);
+    bool stream_stage(int j);
+    void stream_begin(Layer& L, int li, int j);
+    void stream_end(Layer& L, int li, int n, int j);
+    void stream_flush(int n);
+    void stream_release();
     bool recurrent_ = false;   // has state layers: the cache can only grow, a rewind restarts from zero
     Layer* cu_ready_ = nullptr; int cu_n_ = 0, cu_past_ = -1;   // decode: this layer's input norm + int8 copy were made by the layer before
     bool head_fuse_ = false, head_done_ = false;               // the last layer's tail also makes the output norm + its int8 copy
@@ -191,6 +215,8 @@ private:
     std::vector<float> x_, xn_, q_, k_, v_, att_, ff1_, ff2_, tmp_, logits_, qg_;
     float* plog_ = nullptr, * plogA_ = nullptr;   // page-locked logits: graph decodes, draft checks
     std::vector<BQ8> qbuf_;
+    std::vector<BQ8K> qbk_;
+    std::vector<float> attp_;   // CPU decode attention: per head and part, [max, sum, output]
     std::vector<std::vector<float>> scratch_;
 
     std::thread tier_th_, pre_th_;

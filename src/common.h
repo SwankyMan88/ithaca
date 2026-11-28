@@ -63,7 +63,8 @@ public:
         if (n_ == 1 || total <= chunk) { f(0, total, 0); return; }
         {
             std::lock_guard<std::mutex> l(m_);
-            job_ = &f; total_ = total; chunk_ = chunk; next_ = 0; pending_ = n_ - 1; gen_++;
+            job_ = &f; total_ = total; chunk_ = chunk; next_ = 0; pending_ = n_ - 1;
+            gen_.fetch_add(1, std::memory_order_release);
         }
         cv_.notify_all();
         work(0);
@@ -76,12 +77,15 @@ private:
     void worker(int id) {
         uint64_t seen = 0;
         for (;;) {
-            {
+            // Decoding hands out small jobs back to back: spin for about a millisecond before sleeping, so the next
+            // one starts without a wake-up (each costs tens of microseconds on Windows).
+            for (int spin = 0; spin < 8192 && gen_.load(std::memory_order_acquire) == seen && !quit_.load(std::memory_order_relaxed); spin++) _mm_pause();
+            if (gen_.load(std::memory_order_acquire) == seen) {
                 std::unique_lock<std::mutex> l(m_);
-                cv_.wait(l, [&] { return quit_ || gen_ != seen; });
-                if (quit_) return;
-                seen = gen_;
+                cv_.wait(l, [&] { return quit_.load() || gen_.load() != seen; });
             }
+            if (quit_.load()) return;
+            seen = gen_.load(std::memory_order_acquire);
             work(id);
             pending_.fetch_sub(1, std::memory_order_release);
         }
@@ -96,8 +100,8 @@ private:
     std::vector<std::thread> th_;
     std::mutex m_;
     std::condition_variable cv_;
-    uint64_t gen_ = 0;
-    bool quit_ = false;
+    std::atomic<uint64_t> gen_{0};
+    std::atomic<bool> quit_{false};
     const Fn* job_ = nullptr;
     std::atomic<int64_t> next_{0};
     int64_t total_ = 0, chunk_ = 1;

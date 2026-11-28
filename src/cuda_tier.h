@@ -27,6 +27,7 @@ public:
     bool htod(uint64_t dst, const void* src, size_t bytes);
     bool dtoh(void* dst, uint64_t src, size_t bytes);       // synchronizes the compute stream
     bool htod_async(uint64_t dst, const void* src, size_t bytes);  // ordered on the compute stream
+    bool dtoh_async(void* dst, uint64_t src, size_t bytes);        // same; dst must be page-locked to be truly async
     // CUDA graphs: record a launch sequence once, replay it with one call.
     bool begin_capture();
     void* end_capture();           // returns executable graph or nullptr
@@ -81,6 +82,13 @@ public:
     // Returns the device pointer, or 0 if this quant type has no GPU converter (caller falls back).
     uint64_t load_weight(void* file, uint64_t off, size_t nbytes, int gtype, int rows, int cols, int& kind, uint64_t& qoff);
     static bool can_load(int gtype);
+    // The same conversion from a tensor already in RAM into dst (gpu_bytes long), queued on the upload stream.
+    bool stage_weight(const uint8_t* src, size_t nbytes, int gtype, int rows, int cols, uint64_t dst, int& kind, uint64_t& qoff, bool direct = false);
+    bool host_register(void* p, size_t bytes);   // let the GPU copy straight out of this (read-only) memory
+    void host_unregister(void* p);
+    // staging slot k: up = true marks / waits for its weights being ready (upload stream -> compute stream),
+    // up = false for the compute that read them being done (compute stream -> upload stream). record: mark, else wait.
+    bool stage_event(int k, bool up, bool record);
     // IQ weights (kind >= K_IQ) decoded to the K_Q8_0 layout: f16 scales at S, int8 values at Q
     bool iq_to_q8(uint64_t W, int kind, int cols, int rows, uint64_t S, uint64_t Q);
     static size_t gpu_bytes(int gtype, int rows, int cols);
@@ -101,6 +109,7 @@ private:
     void* ftopk_ = nullptr; void* fwsum_ = nullptr; void* fsort_ = nullptr;
     void* cv_[11] = {};
     void* up_ = nullptr;                 // upload stream
+    void* evU_[4] = {}; void* evC_[4] = {};   // staging slots: weights ready, weights read
     static const int kSlots = 6;           // read-ahead depth of the weight loader
     void* pin_[kSlots] = {}; void* ev_[kSlots] = {};
     uint64_t raw_[kSlots] = {};

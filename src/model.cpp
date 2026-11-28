@@ -443,14 +443,7 @@ void Model::tier_thread() {
         bool ok = true;
         for (Lin* l : L.lins()) ok = ok && upload(*l);
         if (ok && dev_ok_) {
-            L.d_an = dev_vec(L.attn_norm); L.d_fn = dev_vec(L.ffn_norm);
-            L.d_qn = dev_vec(L.q_norm); L.d_kn = dev_vec(L.k_norm);
-            L.d_qan = dev_vec(L.qa_norm); L.d_kvan = dev_vec(L.kva_norm); L.d_shg = dev_vec(L.shg);
-            L.d_bq = dev_vec(L.bq); L.d_bk = dev_vec(L.bk); L.d_bv = dev_vec(L.bv);
-            L.d_pan = dev_vec(L.post_attn_norm); L.d_pfn = dev_vec(L.post_ffn_norm);
-            L.d_convw = dev_vec(L.conv_w); L.d_convb = dev_vec(L.conv_b); L.d_ssma = dev_vec(L.ssm_a); L.d_ssmd = dev_vec(L.ssm_d);
-            L.d_dtb = dev_vec(L.ssm_dtb); L.d_ssmnorm = dev_vec(L.ssm_norm); L.d_convst = dev_vec(L.conv_st); L.d_ssmst = dev_vec(L.ssm_st);
-            L.d_bo = dev_vec(L.bo); L.d_sinks = dev_vec(L.sinks); L.d_binp = dev_vec(L.b_inp); L.d_bgate = dev_vec(L.b_gate); L.d_bup = dev_vec(L.b_up); L.d_bdown = dev_vec(L.b_down);
+            upload_small(L);
             {   // the KV cache starts small and grows with the conversation (ensure_kv); the tier plan
                 // already budgets the full context, so growing never pushes this model out of VRAM
                 std::lock_guard<std::mutex> kl(kv_m_);
@@ -466,17 +459,192 @@ void Model::tier_thread() {
         if (ok) L.state = TIER_GPU; else L.plan = TIER_RAM;  // VRAM ran out: fall back
     }
     if (out_plan_ == TIER_GPU && !stop_ && upload(out_)) { d_onorm_ = dev_vec(out_norm_); out_state_ = TIER_GPU; }
+    int pinned = 0;
     for (auto& L : layers_) {
         if (stop_) return;
         if (L.plan != TIER_RAM) continue;
         prefetch_range(L.lo, L.bytes());
-        if (!VirtualLock((void*)L.lo, L.bytes())) {
+        // With a GPU, the layer moves into page-locked memory of its own: prompts copy it to the GPU from there at full
+        // PCIe speed (stream_stage), with no CPU copy on the way. The CPU reads it from there like from the file mapping.
+        void* pin = dev_ok_ && !getenv("ITHACA_NO_PIN") ? cuda().host_alloc(L.bytes()) : nullptr;
+        if (pin) {
+            const size_t nb = L.bytes(), part = (nb / 4 + 4095) & ~(size_t)4095;
+            std::vector<std::thread> th;
+            for (size_t o = 0; o < nb; o += part) th.emplace_back([&, o] { memcpy((uint8_t*)pin + o, L.lo + o, std::min(part, nb - o)); });
+            for (auto& t : th) t.join();
+            for (Lin* l : L.lins())   // the tensors now read from the copy (the old pointers stay valid meanwhile)
+                if (l->t && l->t->data >= L.lo && l->t->data + l->t->nbytes <= L.hi)
+                    const_cast<GTensor*>(l->t)->data = (const uint8_t*)pin + (l->t->data - L.lo);
+            pins_.push_back(pin);
+            L.lo = (const uint8_t*)pin; L.hi = L.lo + nb; L.pinned = true;
+            pinned++;
+        } else if (!VirtualLock((void*)L.lo, L.bytes())) {
             volatile uint8_t sink = 0;  // could not lock: at least fault it into the page cache
             for (const uint8_t* p = L.lo; p < L.hi && !stop_; p += 4096) sink ^= *p;
         }
         ram_bytes_ += L.bytes();
         L.state = TIER_RAM;
     }
+    if (getenv("ITHACA_KINFO") && pinned) fprintf(stderr, "[tier] %d layers in page-locked RAM\n", pinned);
+}
+
+void Model::upload_small(Layer& L) {
+    if (L.dsmall) return;
+    L.d_an = dev_vec(L.attn_norm); L.d_fn = dev_vec(L.ffn_norm);
+    L.d_qn = dev_vec(L.q_norm); L.d_kn = dev_vec(L.k_norm);
+    L.d_qan = dev_vec(L.qa_norm); L.d_kvan = dev_vec(L.kva_norm); L.d_shg = dev_vec(L.shg);
+    L.d_bq = dev_vec(L.bq); L.d_bk = dev_vec(L.bk); L.d_bv = dev_vec(L.bv);
+    L.d_pan = dev_vec(L.post_attn_norm); L.d_pfn = dev_vec(L.post_ffn_norm);
+    L.d_convw = dev_vec(L.conv_w); L.d_convb = dev_vec(L.conv_b); L.d_ssma = dev_vec(L.ssm_a); L.d_ssmd = dev_vec(L.ssm_d);
+    L.d_dtb = dev_vec(L.ssm_dtb); L.d_ssmnorm = dev_vec(L.ssm_norm); L.d_convst = dev_vec(L.conv_st); L.d_ssmst = dev_vec(L.ssm_st);
+    L.d_bo = dev_vec(L.bo); L.d_sinks = dev_vec(L.sinks); L.d_binp = dev_vec(L.b_inp); L.d_bgate = dev_vec(L.b_gate); L.d_bup = dev_vec(L.b_up); L.d_bdown = dev_vec(L.b_down);
+    L.dsmall = true;
+}
+
+// ---- Prompts through layers kept in RAM ----
+// A prompt chunk reads every weight once whatever its length, so for a layer that lives in RAM it is far quicker to
+// copy the layer to the GPU (the conversion kernels of the loader, one layer at a time into one slot) and run it
+// there than to do 512 tokens of matmuls on the CPU. Its K/V go to a temporary fp16 cache: the earlier positions
+// from the host cache, the chunk's new rows back into it afterwards, so decoding on the CPU later sees them.
+// Not for state layers (their state lives on the host) and latent attention.
+bool Model::streamable(Layer& L) {
+    if (L.kva.t || L.ssm_in.t || L.dnet || L.sconv || L.state == TIER_GPU) return false;
+    for (Lin* l : L.lins()) if (l->t && (!CudaTier::can_load(l->t->type) || l->cols % 32)) return false;
+    return true;
+}
+
+size_t Model::stream_bytes(Layer& L) {
+    size_t b = 0;
+    for (Lin* l : L.lins()) if (l->t) b += (CudaTier::gpu_bytes(l->t->type, l->rows, l->cols) + 255) / 256 * 256;
+    return b;
+}
+
+// At the start of a chunk: the layers that will stream, the VRAM for them (as many slots as spare VRAM allows, up
+// to 3, so uploads run ahead while earlier layers compute), and the first uploads queued right away: they overlap
+// with the layers already in VRAM.
+bool Model::stream_plan(int n, const std::vector<char>& on_gpu) {
+    CudaTier& cu = cuda();
+    sq_.clear(); sj_ = 0; sq_ok_.clear();
+    for (int li = 0; li < hp.n_layer; li++) if (!on_gpu[li] && streamable(layers_[li])) sq_.push_back(li);
+    if (sq_.empty()) return false;
+    const size_t kvd = (size_t)hp.n_kv * hp.hd;
+    if (!sw_n_) {
+        size_t need = 0;
+        for (int li : sq_) need = std::max(need, stream_bytes(layers_[li]));
+        const size_t kvb = (size_t)std::min(ctx, ((n_past + gpu_batch_) + 1023) / 1024 * 1024) * kvd * 2 * 2;
+        size_t fr = 0, tot = 0;
+        if (!cu.mem_info(fr, tot) || fr < need + kvb + (192ull << 20)) return false;
+        const int ns = (int)std::max<int64_t>(1, std::min<int64_t>({kStreamSlots, (int64_t)sq_.size(), (int64_t)((fr - kvb - (192ull << 20)) / need)}));
+        for (int k = 0; k < ns; k++) { sw_[k] = cu.alloc(need); if (!sw_[k]) break; sw_n_ = k + 1; }
+        if (!sw_n_) return false;
+        sw_cap_ = need;
+        if (getenv("ITHACA_KINFO")) fprintf(stderr, "[stream] %d slots of %lld MB, %d layers stream, %lld MB VRAM was free\n", sw_n_, (long long)(need >> 20), (int)sq_.size(), (long long)(fr >> 20));
+    }
+    if ((size_t)(n_past + n) > skv_cap_) {   // the fp16 K/V of one layer for every position so far
+        const size_t cap = std::min((size_t)ctx, ((size_t)(n_past + n) + 1023) / 1024 * 1024);
+        if (skc_) { cu.sync(); cu.free(skc_); cu.free(svc_); skc_ = svc_ = 0; skv_cap_ = 0; }
+        skc_ = cu.alloc(cap * kvd * 2); svc_ = cu.alloc(cap * kvd * 2);
+        if (!skc_ || !svc_) { if (skc_) cu.free(skc_); if (svc_) cu.free(svc_); skc_ = svc_ = 0; return false; }
+        skv_cap_ = cap;
+    }
+    sq_ok_.assign(sq_.size(), 0);
+    for (int j = 0; j < (int)sq_.size() && j < sw_n_; j++) stream_stage(j);
+    return true;
+}
+
+// Queue the upload of streamed layer j into its slot (after the compute that last read that slot).
+bool Model::stream_stage(int j) {
+    CudaTier& cu = cuda();
+    Layer& L = layers_[sq_[j]];
+    const int k = j % sw_n_;
+    if (stream_bytes(L) > sw_cap_) return false;
+    upload_small(L);
+    if (j >= sw_n_) cu.stage_event(k, false, false);   // wait until the layer that used this slot was computed
+    size_t off = 0;
+    for (Lin* l : L.lins()) {
+        if (!l->t) continue;
+        int kind = 0; uint64_t qoff = 0;
+        const bool direct = L.pinned && l->t->data >= L.lo && l->t->data + l->t->nbytes <= L.hi;   // page-locked: the GPU copies it directly
+        if (!cu.stage_weight(l->t->data, l->t->nbytes, l->t->type, l->rows, l->cols, sw_[k] + off, kind, qoff, direct)) {
+            for (Lin* m : L.lins()) m->dptr.store(0);
+            return false;
+        }
+        l->gkind = kind; l->gqoff = qoff; l->dptr.store(sw_[k] + off);
+        off += (CudaTier::gpu_bytes(l->t->type, l->rows, l->cols) + 255) / 256 * 256;
+    }
+    cu.stage_event(k, true, true);
+    sq_ok_[j] = 1;
+    return true;
+}
+
+void Model::stream_begin(Layer& L, int li, int j) {
+    CudaTier& cu = cuda();
+    const size_t kvd = (size_t)hp.n_kv * hp.hd;
+    cu.stage_event(j % sw_n_, true, false);   // compute waits for this layer's weights
+    if (n_past > 0) {   // the earlier positions of this layer, from the host cache
+        const size_t o = (size_t)li * ctx * kvd;
+        cu.htod_async(skc_, &kc_[o], (size_t)n_past * kvd * 2);
+        cu.htod_async(svc_, &vc_[o], (size_t)n_past * kvd * 2);
+    }
+    L.d_kc = skc_; L.d_vc = svc_; L.d_ks = L.d_vs = 0;
+    kv16_ = true;
+}
+
+void Model::stream_end(Layer& L, int li, int n, int j) {
+    CudaTier& cu = cuda();
+    const size_t kvd = (size_t)hp.n_kv * hp.hd, rows = (size_t)n * kvd;
+    const size_t need = (stream_rows_.size() + 1) * rows * 2;   // K and V of this layer, after the ones before it
+    if (need > skv_host_cap_) {   // grows rarely: sized for every layer of a full chunk
+        cu.sync();
+        for (auto& r : stream_rows_) {   // rows still waiting go to the cache first
+            const size_t o = ((size_t)r.li * ctx + n_past) * kvd;
+            memcpy(&kc_[o], skv_host_ + r.off, rows * 2); memcpy(&vc_[o], skv_host_ + r.off + rows, rows * 2);
+        }
+        stream_rows_.clear();
+        if (skv_host_) cu.host_free(skv_host_);
+        skv_host_cap_ = (size_t)layers_.size() * gpu_batch_ * kvd * 2 * 2;
+        skv_host_ = (uint16_t*)cu.host_alloc(skv_host_cap_);
+        if (!skv_host_) skv_host_cap_ = 0;
+    }
+    if (skv_host_) {
+        const size_t off = stream_rows_.size() * rows * 2;
+        cu.dtoh_async(skv_host_ + off, skc_ + (uint64_t)n_past * kvd * 2, rows * 2);
+        cu.dtoh_async(skv_host_ + off + rows, svc_ + (uint64_t)n_past * kvd * 2, rows * 2);
+        stream_rows_.push_back({li, off});
+    } else {   // no page-locked buffer: copy now (waits for the layer)
+        const size_t o = ((size_t)li * ctx + n_past) * kvd;
+        cu.dtoh(&kc_[o], skc_ + (uint64_t)n_past * kvd * 2, rows * 2);
+        cu.dtoh(&vc_[o], svc_ + (uint64_t)n_past * kvd * 2, rows * 2);
+    }
+    for (Lin* l : L.lins()) l->dptr.store(0);
+    L.d_kc = L.d_vc = 0;
+    kv16_ = false;
+    cu.stage_event(j % sw_n_, false, true);   // its slot is free once this compute is done
+    if (j + sw_n_ < (int)sq_.size()) stream_stage(j + sw_n_);
+}
+
+void Model::stream_flush(int n) {   // the chunk is done: its streamed layers' new K/V rows into the host cache
+    if (stream_rows_.empty()) return;
+    cuda().sync();
+    const size_t kvd = (size_t)hp.n_kv * hp.hd, rows = (size_t)n * kvd;
+    for (auto& r : stream_rows_) {
+        const size_t o = ((size_t)r.li * ctx + n_past) * kvd;
+        memcpy(&kc_[o], skv_host_ + r.off, rows * 2); memcpy(&vc_[o], skv_host_ + r.off + rows, rows * 2);
+    }
+    stream_rows_.clear();
+}
+
+void Model::stream_release() {   // after the request: the VRAM goes back to whoever needs it
+    if (!sw_n_ && !skc_ && !skv_host_) return;
+    CudaTier& cu = cuda();
+    cu.sync();
+    for (int k = 0; k < sw_n_; k++) cu.free(sw_[k]);
+    sw_n_ = 0; sq_.clear(); sq_ok_.clear();
+    if (skc_) cu.free(skc_);
+    if (svc_) cu.free(svc_);
+    if (skv_host_) cu.host_free(skv_host_);
+    skc_ = svc_ = 0; sw_cap_ = skv_cap_ = 0; skv_host_ = nullptr; skv_host_cap_ = 0;
+    stream_rows_.clear();
 }
 
 void Model::prefetch_thread() {
@@ -504,11 +672,15 @@ void Model::unload() {
     parked_.clear(); parked_bytes_ = 0;
     if (plog_) { cuda().host_free(plog_); plog_ = nullptr; }
     if (plogA_) { cuda().host_free(plogA_); plogA_ = nullptr; }
+    stream_release();
     stop_ = true;
     pre_cv_.notify_all();
     if (tier_th_.joinable()) tier_th_.join();
     if (pre_th_.joinable()) pre_th_.join();
     pool_.stop();
+    cuda().sync();
+    for (void* p : pins_) cuda().host_free(p);   // RAM layers' page-locked copies (nothing reads them any more)
+    pins_.clear();
     auto fr = [](Lin& l) { uint64_t p = l.dptr.exchange(0); if (p) cuda().free(p); };
     fr(out_);
     dev_ok_ = false;
@@ -608,10 +780,62 @@ void Model::ensure_buffers(int n) {
     }
 }
 
+static double g_cpu_layer_t = 0, g_cpu_wait_t = 0;   // ITHACA_CPUPROF: time in CPU layers, waiting for the GPU part
+
 void Model::matmul(Lin& w, const float* X, int n, float* Y) {
     uint64_t dp = w.dptr.load(std::memory_order_acquire);
     if (dp && cuda().matmul(dp, w.gqoff, w.gkind, X, n, w.cols, w.rows, Y)) return;
+    static const bool prof = getenv("ITHACA_CPUPROF") != nullptr;
+    const double t0 = prof ? now_sec() : 0;
     matmul_raw(w.t->type, w.t->data, w.rows, w.cols, X, n, Y);
+    if (prof && n == 1) {   // decode on the CPU: matmul time and the bytes it read, against the whole step
+        static double tm = 0, by = 0, tlast = 0, tstep = 0; static int calls = 0;
+        tm += now_sec() - t0; by += (double)gtype_row_bytes(w.t->type, w.cols) * w.rows;
+        if (++calls % 2000 == 0) { const double now = now_sec(); if (tlast) tstep = now - tlast; tlast = now;
+            fprintf(stderr, "[cpu] matmuls %.0f%% of the time, %.1f GB/s while in them; CPU layers %.0f%% (of it waiting for the GPU part %.0f%%)\n", tstep > 0 ? 100 * tm / tstep : 0, by / tm / 1e9,
+                    tstep > 0 ? 100 * g_cpu_layer_t / tstep : 0, tstep > 0 ? 100 * g_cpu_wait_t / tstep : 0); tm = by = 0; g_cpu_layer_t = g_cpu_wait_t = 0; }
+    }
+}
+
+// One row of a quantized matrix against an activation prepared for its type (K-quants: BQ8K, Q4_0 / Q8_0: BQ8,
+// anything else: floats, expanded into buf).
+static float row_dot(int type, const uint8_t* wr, int cols, const BQ8K* qk, const BQ8* q8, const float* xf, float* buf) {
+    if (qk) return dot_k(type, wr, qk, cols / 256);
+    if (q8) return type == GT_Q4_0 ? dot_q4_0(wr, q8, cols / 32) : dot_q8_0(wr, q8, cols / 32);
+    if (type == GT_F32) return dot_f32((const float*)wr, xf, cols);
+    dequant_row(type, wr, buf, cols);
+    return dot_f32(buf, xf, cols);
+}
+
+// Several matrices over the same input on the CPU (q, k, v; gate, up): the input quantized once per kind of dot
+// product and all their rows in one job, instead of one job (and one quantization) each.
+void Model::matmul_many(int cnt, Lin* const* w, float* const* Y, const float* X, int n) {
+    bool cpu = !getenv("ITHACA_NO_MANY");
+    for (int i = 0; i < cnt; i++) cpu = cpu && !w[i]->dptr.load() && w[i]->t && w[i]->cols == w[0]->cols;
+    if (!cpu) { for (int i = 0; i < cnt; i++) matmul(*w[i], X, n, Y[i]); return; }
+    const int cols = w[0]->cols;
+    int mode[4]; int64_t start[5] = {0};
+    bool needk = false, need8 = false;
+    for (int i = 0; i < cnt; i++) {
+        const int ty = w[i]->t->type;
+        mode[i] = has_dot_k(ty) && cols % 256 == 0 && !getenv("ITHACA_NO_KDOT") ? 1 : ty == GT_Q4_0 || ty == GT_Q8_0 ? 2 : 0;
+        needk |= mode[i] == 1; need8 |= mode[i] == 2;
+        start[i + 1] = start[i] + w[i]->rows;
+    }
+    if (needk) { const int nb = cols / 256; if (qbk_.size() < (size_t)n * nb) qbk_.resize((size_t)n * nb); for (int t = 0; t < n; t++) quantize_act_k(X + (size_t)t * cols, qbk_.data() + (size_t)t * nb, cols); }
+    if (need8) { const int nb = cols / 32; if (qbuf_.size() < (size_t)n * nb) qbuf_.resize((size_t)n * nb); for (int t = 0; t < n; t++) quantize_act(X + (size_t)t * cols, qbuf_.data() + (size_t)t * nb, cols); }
+    pool_.run(start[cnt], 16, [&](int64_t b, int64_t e, int tid) {
+        float* buf = scratch_[tid].data();
+        int m = 0;
+        for (int64_t r = b; r < e; r++) {
+            while (r >= start[m + 1]) m++;
+            const int ty = w[m]->t->type, rows = w[m]->rows; const int64_t rr = r - start[m];
+            const uint8_t* wr = w[m]->t->data + rr * gtype_row_bytes(ty, cols);
+            for (int t = 0; t < n; t++)
+                Y[m][(size_t)t * rows + rr] = row_dot(ty, wr, cols, mode[m] == 1 ? qbk_.data() + (size_t)t * (cols / 256) : nullptr,
+                                                       mode[m] == 2 ? qbuf_.data() + (size_t)t * (cols / 32) : nullptr, X + (size_t)t * cols, buf);
+        }
+    });
 }
 
 void Model::matmul_raw(int type, const uint8_t* base, int rows, int cols, const float* X, int n, float* Y) {
@@ -625,6 +849,19 @@ void Model::matmul_raw(int type, const uint8_t* base, int rows, int cols, const 
                 const uint8_t* wr = base + r * rb;
                 for (int t = 0; t < n; t++)
                     Y[(size_t)t * rows + r] = type == GT_Q4_0 ? dot_q4_0(wr, qb + (size_t)t * nb, nb) : dot_q8_0(wr, qb + (size_t)t * nb, nb);
+            }
+        });
+        return;
+    }
+    if (has_dot_k(type) && cols % 256 == 0 && !getenv("ITHACA_NO_KDOT")) {   // K-quants: int8 dot products on the blocks as stored
+        const int nb = cols / 256;
+        if (qbk_.size() < (size_t)n * nb) qbk_.resize((size_t)n * nb);
+        for (int t = 0; t < n; t++) quantize_act_k(X + (size_t)t * cols, qbk_.data() + (size_t)t * nb, cols);
+        const BQ8K* qb = qbk_.data();
+        pool_.run(rows, 16, [&](int64_t b, int64_t e, int) {
+            for (int64_t r = b; r < e; r++) {
+                const uint8_t* wr = base + r * rb;
+                for (int t = 0; t < n; t++) Y[(size_t)t * rows + r] = dot_k(type, wr, qb + (size_t)t * nb, nb);
             }
         });
         return;
@@ -886,6 +1123,64 @@ void Model::moe_cpu(Layer& L, int n) {
     auto bias = [&](const std::vector<float>& b, int e, float* y, int c, int w) { if (!b.empty()) for (int i = 0; i < c; i++) for (int j = 0; j < w; j++) y[(size_t)i * w + j] += b[(size_t)e * w + j]; };
     const size_t eg = gtype_row_bytes(L.gate_exps.t->type, d) * ff, eu = gtype_row_bytes(L.up_exps.t->type, d) * ff,
                  ed = gtype_row_bytes(L.down_exps.t->type, ff) * d;
+    if (n <= 4 && !getenv("ITHACA_NO_MOEBATCH")) {
+        // A few tokens (decoding): the input quantized once, then one job for the gate and up rows of every chosen
+        // expert and one for their down rows, instead of three small jobs (and three quantizations) per expert.
+        struct Task { int e, t, slot; };   // slot: this (expert, token)'s row in the scratch buffers
+        std::vector<Task> tk;
+        for (int e = 0; e < hp.n_expert; e++) for (auto& pr : pe[e]) tk.push_back({e, pr.first, (int)tk.size()});
+        const int S = (int)tk.size();
+        if (!S) return;
+        const int tg = L.gate_exps.t->type, tu = L.up_exps.t->type, td = L.down_exps.t->type;
+        auto prep = [&](int type, int cols, const float* x, int rows, std::vector<BQ8K>& qk, std::vector<BQ8>& q8) {
+            if (has_dot_k(type) && cols % 256 == 0 && !getenv("ITHACA_NO_KDOT")) { qk.resize((size_t)rows * cols / 256); for (int r = 0; r < rows; r++) quantize_act_k(x + (size_t)r * cols, qk.data() + (size_t)r * cols / 256, cols); return 1; }
+            if (type == GT_Q4_0 || type == GT_Q8_0) { q8.resize((size_t)rows * cols / 32); for (int r = 0; r < rows; r++) quantize_act(x + (size_t)r * cols, q8.data() + (size_t)r * cols / 32, cols); return 2; }
+            return 0;
+        };
+        std::vector<BQ8K> xk, xk2, hk; std::vector<BQ8> x8, x82, h8;
+        const int mg = prep(tg, d, xn_.data(), n, xk, x8), mu = tu == tg ? mg : prep(tu, d, xn_.data(), n, xk2, x82);
+        const std::vector<BQ8K>& xku = tu == tg ? xk : xk2; const std::vector<BQ8>& x8u = tu == tg ? x8 : x82;
+        std::vector<float> g((size_t)S * ff), u((size_t)S * ff), h((size_t)S * ff), o((size_t)S * d);
+        pool_.run((int64_t)S * ff * 2, 64, [&](int64_t b, int64_t e_, int tid) {
+            float* buf = scratch_[tid].data();
+            for (int64_t i = b; i < e_; i++) {
+                const int up = i >= (int64_t)S * ff; const int64_t j = up ? i - (int64_t)S * ff : i;
+                const Task& T = tk[j / ff]; const int r = (int)(j % ff);
+                const int type = up ? tu : tg, m = up ? mu : mg;
+                const uint8_t* wr = (up ? L.up_exps.t->data + T.e * eu : L.gate_exps.t->data + T.e * eg) + (size_t)r * gtype_row_bytes(type, d);
+                const BQ8K* qk = m == 1 ? (up ? xku : xk).data() + (size_t)T.t * (d / 256) : nullptr;
+                const BQ8* q8 = m == 2 ? (up ? x8u : x8).data() + (size_t)T.t * (d / 32) : nullptr;
+                (up ? u : g)[(size_t)T.slot * ff + r] = row_dot(type, wr, d, qk, q8, xn_.data() + (size_t)T.t * d, buf);
+            }
+        });
+        for (auto& T : tk) {
+            bias(L.b_gate, T.e, &g[(size_t)T.slot * ff], 1, ff); bias(L.b_up, T.e, &u[(size_t)T.slot * ff], 1, ff);
+            float* hh = &h[(size_t)T.slot * ff]; const float* gg = &g[(size_t)T.slot * ff]; const float* uu = &u[(size_t)T.slot * ff];
+            if (hp.oai) for (int i = 0; i < ff; i++) hh[i] = act_oai(gg[i], uu[i]);
+            else { memcpy(hh, gg, ff * 4); act_mul(hh, uu, ff, hp.gelu); }
+        }
+        const int mdn = prep(td, ff, h.data(), S, hk, h8);
+        pool_.run((int64_t)S * d, 64, [&](int64_t b, int64_t e_, int tid) {
+            float* buf = scratch_[tid].data();
+            for (int64_t i = b; i < e_; i++) {
+                const Task& T = tk[i / d]; const int r = (int)(i % d);
+                const uint8_t* wr = L.down_exps.t->data + T.e * ed + (size_t)r * gtype_row_bytes(td, ff);
+                o[(size_t)T.slot * d + r] = row_dot(td, wr, ff, mdn == 1 ? hk.data() + (size_t)T.slot * (ff / 256) : nullptr,
+                                                    mdn == 2 ? h8.data() + (size_t)T.slot * (ff / 32) : nullptr, &h[(size_t)T.slot * ff], buf);
+            }
+        });
+        for (int e = 0; e < hp.n_expert; e++)   // weighted sum, in the order the per-expert loop used
+            for (size_t i = 0; i < pe[e].size(); i++) {
+                const Task* T = nullptr;
+                for (auto& q : tk) if (q.e == e && q.t == pe[e][i].first) { T = &q; break; }
+                float* ob = &o[(size_t)T->slot * d];
+                bias(L.b_down, e, ob, 1, d);
+                const float w = pe[e][i].second * hp.res_scale * hp.exp_scale;
+                float* xr = &x_[(size_t)pe[e][i].first * d];
+                for (int j = 0; j < d; j++) xr[j] += w * ob[j];
+            }
+        return;
+    }
     for (int e = 0; e < hp.n_expert; e++) {
         const int c = (int)pe[e].size();
         if (!c) continue;
@@ -894,7 +1189,7 @@ void Model::moe_cpu(Layer& L, int n) {
         matmul_raw(L.up_exps.t->type, L.up_exps.t->data + e * eu, ff, d, moe_x_.data(), c, ff2_.data());
         bias(L.b_gate, e, ff1_.data(), c, ff); bias(L.b_up, e, ff2_.data(), c, ff);
         if (hp.oai) for (size_t i = 0; i < (size_t)c * ff; i++) ff1_[i] = act_oai(ff1_[i], ff2_[i]);
-        else for (size_t i = 0; i < (size_t)c * ff; i++) ff1_[i] = (hp.gelu ? act_gelu(ff1_[i]) : act_silu(ff1_[i])) * ff2_[i];
+        else act_mul(ff1_.data(), ff2_.data(), (size_t)c * ff, hp.gelu);
         matmul_raw(L.down_exps.t->type, L.down_exps.t->data + e * ed, d, ff, ff1_.data(), c, tmp_.data());
         bias(L.b_down, e, tmp_.data(), c, d);
         for (int i = 0; i < c; i++) {
@@ -1213,9 +1508,10 @@ void Model::gpu_layer(Layer& L, int n, unsigned nc) {
     }
     uint64_t cs = L.swa ? dCS2_ : dCS_;
     unsigned win = L.swa ? (unsigned)hp.swa_window : 0;
+    const bool q8 = kvq8_ && !kv16_;   // a streamed layer's cache is fp16
     const bool qn_head = !L.d_qn || (int)L.q_norm.size() == (int)hd, kn_head = !L.d_kn || (int)L.k_norm.size() == (int)hd;
     if (!(!L.kva.t && qn_head && kn_head &&
-          cu.qk_post(dQ_, dK_, dV_, L.d_bq, L.d_bk, L.d_bv, L.d_qn, L.d_kn, cs, L.d_kc, L.d_vc, kvq8_ ? L.d_ks : 0, kvq8_ ? L.d_vs : 0, dPOS_,
+          cu.qk_post(dQ_, dK_, dV_, L.d_bq, L.d_bk, L.d_bv, L.d_qn, L.d_kn, cs, L.d_kc, L.d_vc, q8 ? L.d_ks : 0, q8 ? L.d_vs : 0, dPOS_,
                      n, nh, nkv, hd, half, neox != 0, !L.nope, eps))) {
         if (L.d_bq) cu.ew(CudaTier::BIAS, un * qd, {&dQ_, &L.d_bq, &qd});
         if (L.d_bk) cu.ew(CudaTier::BIAS, un * kvd, {&dK_, &L.d_bk, &kvd});
@@ -1226,7 +1522,7 @@ void Model::gpu_layer(Layer& L, int n, unsigned nc) {
             cu.launch(CudaTier::ROPE, un, 1, 256, {&dQ_, &cs, &nh, &hd, &half, &neox, &qd});
             cu.launch(CudaTier::ROPE, un, 1, 256, {&dK_, &cs, &nkv, &hd, &half, &neox, &kvd});
         }
-        if (kvq8_) {
+        if (q8) {
             cu.launch(CudaTier::KVSTORE_Q8, un * nkv, 1, 32, {&dK_, &L.d_kc, &L.d_ks, &dPOS_, &hd, &nkv});
             cu.launch(CudaTier::KVSTORE_Q8, un * nkv, 1, 32, {&dV_, &L.d_vc, &L.d_vs, &dPOS_, &hd, &nkv});
         } else {
@@ -1246,7 +1542,7 @@ void Model::gpu_layer(Layer& L, int n, unsigned nc) {
         cu.launch_raw(f_gqa_, nkv, spl, un, 256, 0, a);
     }
     else if (!(n > 1 && tc_prefill_ && gx().attn_prefill(dQ_, L.d_kc, L.d_vc, dATT_, n, n_past, qd, kvd, nh, grp, hd, scale, win, nc,
-                                                        kvq8_ ? L.d_ks : 0, kvq8_ ? L.d_vs : 0, L.d_sinks, hp.attn_softcap)))
+                                                        q8 ? L.d_ks : 0, q8 ? L.d_vs : 0, L.d_sinks, hp.attn_softcap)))
         cu.launch(CudaTier::ATTN, nh, un * spl, 256, {&dQ_, &L.d_kc, &L.d_vc, &dATT_, &dSC_, &nh, &hd, &kvd, &grp, &dPOS_, &ctxu, &scale, &spl, &dPM_, &dPL_, &dPO_, &win, &nc});
     bool cq = false;   // dATT_'s int8 copy made by the combine step
     if (spl > 1) {
@@ -1423,6 +1719,8 @@ const float* Model::eval(const int* toks, int n_all) {
         }
     }
     const int B = dev_ok_ ? gpu_batch_ : 256;
+    static const int stream_min = getenv("ITHACA_STREAM_MIN") ? atoi(getenv("ITHACA_STREAM_MIN")) : 32;
+    struct StreamDone { Model* m; ~StreamDone() { m->stream_release(); } } stream_done{this};
     // Placement is fixed for the whole request: a layer that reaches VRAM mid-request joins at the next one.
     std::vector<char> on_gpu(hp.n_layer);
     for (int i = 0; i < hp.n_layer; i++) on_gpu[i] = dev_ok_ && layers_[i].state == TIER_GPU;
@@ -1453,6 +1751,8 @@ const float* Model::eval(const int* toks, int n_all) {
         const int grp = hp.n_head / hp.n_kv;
         const size_t kvdz = (size_t)kvd;
         bool on_dev = false, cs_up = false;
+        // a long enough chunk runs the layers kept in RAM on the GPU too (stream_plan)
+        bool stream_now = dev_ok_ && !migrating_ && !nc && n >= stream_min && !getenv("ITHACA_NO_STREAM") && stream_plan(n, on_gpu);
         for (int li = 0; li < hp.n_layer; li++) {
             // a big model can spend minutes on one prompt chunk: Stop is honoured between layers too.
             // n_past only advances when the chunk completes, so the cache stays consistent.
@@ -1460,7 +1760,9 @@ const float* Model::eval(const int* toks, int n_all) {
             Layer& L = layers_[li];
             { std::lock_guard<std::mutex> l(pre_m_); pre_want_ = li + 1; }
             pre_cv_.notify_one();
-            if (on_gpu[li]) {
+            const int sj = stream_now && sj_ < (int)sq_.size() && sq_[sj_] == li ? sj_++ : -1;
+            const bool strm = sj >= 0 && sq_ok_[sj];   // staged: runs on the GPU (an odd tensor: the CPU it is)
+            if (on_gpu[li] || strm) {
                 CudaTier& cu = cuda();
                 if (!on_dev) { cu.htod_async(dX_, x_.data(), (size_t)n * d * 4); on_dev = true; }
                 if (!cs_up) {
@@ -1471,6 +1773,15 @@ const float* Model::eval(const int* toks, int n_all) {
                     cu.dtoh(&p, dPOS_, 4);  // small sync so the host buffers above are consumed
                     cs_up = true;
                 }
+                static const bool sprof = getenv("ITHACA_STREAMPROF") != nullptr;
+                if (sprof && n > 1) {   // where a chunk's time goes: layers in VRAM, streamed layers (waits included)
+                    static double t_res = 0, t_str = 0, t_last = 0; static int last_li = -1;
+                    cu.sync(); const double t = now_sec();
+                    if (last_li >= 0 && li > last_li) (strm ? t_str : t_res) += t - t_last;
+                    t_last = t; last_li = li;
+                    if (li == hp.n_layer - 1 || li == 0) { if (li == 0 && t_res + t_str > 0) fprintf(stderr, "[stream] chunk: VRAM layers %.0f ms, streamed %.0f ms\n", t_res * 1e3, t_str * 1e3); if (li == 0) t_res = t_str = 0; }
+                }
+                if (strm) { stream_begin(L, li, sj); gpu_layer(L, n, nc); stream_end(L, li, n, sj); continue; }
                 auto kv_sync = [&](int k) {  // layer just moved to VRAM: bring its CPU-computed KV along
                     Layer& M = layers_[k];
                     if (M.kv_dev >= n_past) return;
@@ -1525,7 +1836,9 @@ const float* Model::eval(const int* toks, int n_all) {
                 L.kv_dev = n_past + n;
                 continue;
             }
-            if (on_dev) { cuda().dtoh(x_.data(), dX_, (size_t)n * d * 4); on_dev = false; }
+            static const bool cprof = getenv("ITHACA_CPUPROF") != nullptr;
+            struct LT { bool on; double t0; ~LT() { if (on) g_cpu_layer_t += now_sec() - t0; } } lt{cprof && n == 1, now_sec()};
+            if (on_dev) { const double a = now_sec(); cuda().dtoh(x_.data(), dX_, (size_t)n * d * 4); on_dev = false; if (lt.on) g_cpu_wait_t += now_sec() - a; }
 
             if (hp.no_prenorm) memcpy(xn_.data(), x_.data(), (size_t)n * d * 4);
             else rmsnorm(x_.data(), L.attn_norm.data(), xn_.data(), n, d);
@@ -1546,10 +1859,12 @@ const float* Model::eval(const int* toks, int n_all) {
                 if (L.qgate) {   // per head [q | gate]: q to q_, the gate kept for the output
                     qg_.resize((size_t)n * 2 * qd); matmul(L.q, xn_.data(), n, qg_.data());
                     for (int t = 0; t < n; t++) for (int h = 0; h < hp.n_head; h++) memcpy(&q_[(size_t)t * qd + (size_t)h * hd], &qg_[(size_t)t * 2 * qd + (size_t)h * 2 * hd], hd * 4);
-                } else
-                matmul(L.q, xn_.data(), n, q_.data());
-                matmul(L.k, xn_.data(), n, k_.data());
-                matmul(L.v, xn_.data(), n, v_.data());
+                    matmul(L.k, xn_.data(), n, k_.data());
+                    matmul(L.v, xn_.data(), n, v_.data());
+                } else {
+                    Lin* ws[3] = {&L.q, &L.k, &L.v}; float* ys[3] = {q_.data(), k_.data(), v_.data()};
+                    matmul_many(3, ws, ys, xn_.data(), n);
+                }
             }
             for (int t = 0; t < n; t++) {
                 if (!L.bq.empty()) for (int i = 0; i < qd; i++) q_[(size_t)t * qd + i] += L.bq[i];
@@ -1568,6 +1883,52 @@ const float* Model::eval(const int* toks, int n_all) {
             }
             const uint16_t* kbase = &kc_[(size_t)li * ctx * kvd];
             const uint16_t* vbase = &vc_[(size_t)li * ctx * kvd];
+            const int span = n_past + 1;
+            if (n == 1 && !nc && span >= 128 && !getenv("ITHACA_NO_SPLITATT")) {
+                // One token: each head's positions are split over the threads too (a head per task left threads idle
+                // or doing two heads while others did one). Each part keeps its own max, sum and output; merged below.
+                const int S = std::max(1, std::min(16, span / 64)), H = hp.n_head;
+                const int pos = n_past, j00 = L.swa && hp.swa_window && pos + 1 > hp.swa_window ? pos + 1 - hp.swa_window : 0, len = pos + 1 - j00;
+                if (attp_.size() < (size_t)H * S * (hd + 2)) attp_.resize((size_t)H * S * (hd + 2));
+                pool_.run((int64_t)H * S, 1, [&](int64_t b, int64_t e, int tid) {
+                    float* sc = scratch_[tid].data();
+                    for (int64_t idx = b; idx < e; idx++) {
+                        const int h = (int)(idx / S), part = (int)(idx % S), kvh = h / grp;
+                        const int j0 = j00 + (int)((int64_t)len * part / S), j1 = j00 + (int)((int64_t)len * (part + 1) / S);
+                        float* P = &attp_[(size_t)idx * (hd + 2)];   // [max, sum, out...]
+                        const float* qv = &q_[(size_t)h * hd];
+                        float mx = -1e30f;
+                        for (int j = j0; j < j1; j++) {
+                            float s = dot_f16(qv, kbase + (size_t)j * kvd + kvh * hd, hd) * scale;
+                            if (hp.attn_softcap > 0) s = hp.attn_softcap * std::tanh(s / hp.attn_softcap);
+                            sc[j - j0] = s; if (s > mx) mx = s;
+                        }
+                        const int cnt = j1 - j0;
+                        float sum = exp_sub(sc, cnt, mx);   // sc[i] = exp(sc[i] - mx), returns the sum
+                        float* o = P + 2;
+                        memset(o, 0, hd * 4);
+                        for (int j = j0; j < j1; j++) axpy_f16(o, sc[j - j0], vbase + (size_t)j * kvd + kvh * hd, hd);
+                        P[0] = cnt ? mx : -1e30f; P[1] = sum;
+                    }
+                });
+                for (int h = 0; h < H; h++) {   // merge the parts: rescale each to the overall max
+                    float M = -1e30f;
+                    for (int part = 0; part < S; part++) M = std::max(M, attp_[((size_t)h * S + part) * (hd + 2)]);
+                    float sum = 0;
+                    if (!L.sinks.empty()) { M = std::max(M, L.sinks[h]); sum = std::exp(L.sinks[h] - M); }   // a logit with no value
+                    float* o = &att_[(size_t)h * hd];
+                    memset(o, 0, hd * 4);
+                    for (int part = 0; part < S; part++) {
+                        const float* P = &attp_[((size_t)h * S + part) * (hd + 2)];
+                        if (P[1] == 0) continue;
+                        const float f = std::exp(P[0] - M);
+                        sum += P[1] * f;
+                        for (int i = 0; i < hd; i++) o[i] += f * P[2 + i];
+                    }
+                    const float inv = 1.f / sum;
+                    for (int i = 0; i < hd; i++) o[i] *= inv;
+                }
+            } else
             pool_.run((int64_t)n * hp.n_head, 1, [&](int64_t b, int64_t e, int tid) {
                 float* sc = scratch_[tid].data();
                 for (int64_t idx = b; idx < e; idx++) {
@@ -1611,7 +1972,7 @@ const float* Model::eval(const int* toks, int n_all) {
             if (L.gate_exps.t) {
                 if (L.shexp) {   // shared experts: dense SwiGLU on every token, (gated and) added, then the routed experts
                     matmul(L.gate, xn_.data(), n, ff1_.data()); matmul(L.up, xn_.data(), n, ff2_.data());
-                    for (size_t i = 0; i < (size_t)n * ff; i++) ff1_[i] = silu(ff1_[i]) * ff2_[i];
+                    act_mul(ff1_.data(), ff2_.data(), (size_t)n * ff, false);
                     matmul(L.down, ff1_.data(), n, tmp_.data());
                     for (int t = 0; t < n; t++) {
                         float g = hp.res_scale;
@@ -1627,14 +1988,15 @@ const float* Model::eval(const int* toks, int n_all) {
                     for (int i = 0; i < ff; i++)
                         ff1_[(size_t)t * ff + i] = silu(tmp_[(size_t)t * 2 * ff + i]) * tmp_[(size_t)t * 2 * ff + ff + i];
             } else {
-                matmul(L.gate, xn_.data(), n, ff1_.data());
-                matmul(L.up, xn_.data(), n, ff2_.data());
-                for (size_t i = 0; i < (size_t)n * ff; i++) ff1_[i] = (hp.gelu ? act_gelu(ff1_[i]) : silu(ff1_[i])) * ff2_[i];
+                Lin* ws[2] = {&L.gate, &L.up}; float* ys[2] = {ff1_.data(), ff2_.data()};
+                matmul_many(2, ws, ys, xn_.data(), n);
+                act_mul(ff1_.data(), ff2_.data(), (size_t)n * ff, hp.gelu);
             }
             matmul(L.down, ff1_.data(), n, tmp_.data());
             if (!L.post_ffn_norm.empty()) rmsnorm(tmp_.data(), L.post_ffn_norm.data(), tmp_.data(), n, d);
             for (size_t i = 0; i < (size_t)n * d; i++) x_[i] += tmp_[i] * hp.res_scale;
         }
+        stream_flush(n);
         if (c0 + n >= n_all && head_gpu && out_.dptr.load()) {
             CudaTier& cu = cuda();
             if (!on_dev) { cu.htod_async(dX_, x_.data(), (size_t)n * d * 4); on_dev = true; }
@@ -1700,6 +2062,35 @@ std::string Model::tier_json() {
 
 // --quanttest <file.gguf>: for each quant type in the file, load one tensor with the GPU converter
 // and compare a GPU matmul against a CPU dequantized reference.
+int cpu_quant_selftest(const std::wstring& path) {   // --cputest: the CPU int8 dot products against the reference expansion
+    GGUF g; std::string err;
+    if (!g.open(path, err)) { printf("open failed: %s\n", err.c_str()); return 1; }
+    std::vector<int> seen; int bad = 0;
+    for (auto& t : g.tensors) {
+        if (t.nd != 2 || !has_dot_k(t.type) || t.ne[0] % 256 || std::find(seen.begin(), seen.end(), t.type) != seen.end()) continue;
+        seen.push_back(t.type);
+        const int cols = (int)t.ne[0], rows = (int)std::min<int64_t>(t.ne[1], 1024), nb = cols / 256;
+        const size_t rb = gtype_row_bytes(t.type, cols);
+        std::vector<float> x(cols), row(cols);
+        uint32_t sd = 7; for (auto& v : x) { sd = sd * 1664525 + 1013904223; v = ((sd >> 8) & 0xFFFF) / 32768.f - 1.f; }
+        std::vector<BQ8K> q(nb); quantize_act_k(x.data(), q.data(), cols);
+        double num = 0, den = 0;
+        for (int r = 0; r < rows; r++) {
+            dequant_row(t.type, t.data + r * rb, row.data(), cols);
+            double a = 0; for (int i = 0; i < cols; i++) a += (double)row[i] * x[i];
+            const double y = dot_k(t.type, t.data + r * rb, q.data(), nb);
+            num += (y - a) * (y - a); den += a * a;
+        }
+        const double e = std::sqrt(num / std::max(den, 1e-30));
+        double t0 = now_sec(); volatile float sink = 0; int reps = 0;
+        do { for (int r = 0; r < rows; r++) sink = sink + dot_k(t.type, t.data + r * rb, q.data(), nb); reps++; } while (now_sec() - t0 < 0.3);
+        const double gbs = (double)rows * rb * reps / (now_sec() - t0) / 1e9;
+        printf("  %-6s %-30s rel.err %.5f  one thread %.1f GB/s  %s\n", gtype_name(t.type), t.name.c_str(), e, gbs, e < 0.02 ? "OK" : "BAD");
+        bad += e >= 0.02;
+    }
+    return bad;
+}
+
 int quant_selftest(const std::wstring& path) {
     GGUF g; std::string err;
     if (!g.open(path, err)) { printf("open failed: %s\n", err.c_str()); return 1; }
